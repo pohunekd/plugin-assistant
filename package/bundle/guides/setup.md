@@ -210,7 +210,7 @@ or one launchd job per worker generation, and the daemon and workers are
 siblings, so restarting the daemon never stops a worker. The release archive's
 `packaging/install-daemon.sh` wraps this command and first verifies the archive:
 the `MANIFEST` must describe a daemon archive built for this host (Linux x86_64
-or native macOS arm64, never an Intel Mac or a Rosetta shell), the host must meet
+or Linux aarch64, or native macOS arm64; never an Intel Mac or a Rosetta shell), the host must meet
 the archive's minimum macOS version, and every listed member must be present,
 unmodified, and not writable by another account; otherwise it exits before
 running any archive binary, with nothing changed. The verifier runs `id` from
@@ -273,7 +273,19 @@ matches this release from the signed plugin index, under the same consent: the
 daemon verifies the index and the archive digest, and every outcome without that
 verification (index unreachable or without the package, a document the daemon
 refuses, a daemon without the index channel) is a gap that ends the run with
-`setup_incomplete` and the manual command of `docs/install.md`. `pohunek service
+`setup_incomplete` and the manual command of `docs/install.md`. A package whose
+selected version you disabled, or an installed one with no selected version, is
+a hold too: the run ends `setup_incomplete`, leaves your choice as it is and
+names the `plugin enable` and `plugin select` steps, the same hold
+`pohunek service upgrade` reports.
+The disable wins even when the selected version is revoked or faulted:
+nothing installs enabled and selected over it, and the hold names an install
+and select of the healthy listed version instead of an `plugin enable` the
+daemon refuses. A listed digest the daemon holds revoked is still refused,
+and a faulted one still installed again, even under such a hold: a revoked
+digest is never something to enable and a faulted install is repaired, not
+held.
+`pohunek service
 upgrade` installs the package itself after a committed upgrade to a newer version
 (`--no-assistant-package` skips it) and reports the outcome as `assistant.install`,
 with `not_published` and `pohunek setup` while the index does not list it yet;
@@ -299,7 +311,9 @@ changed while the preview was shown stops the run before any change.
 The subcommands are:
 
 - `pohunek setup config` writes a default `attach.conf` (the `pohunek attach`
-  reconnect settings, every key commented at its default) and the
+  reconnect settings, the remote liveness bounds and the
+  `attach_program_status` switch for its OSC 7501 records, every key commented
+  at its default) and the
   `prompts/issue.tmpl` and `prompts/pr.tmpl` templates the daemon resolves for
   project actions. Existing files are never overwritten unless `--force` is
   given.

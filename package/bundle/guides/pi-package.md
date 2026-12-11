@@ -2,7 +2,7 @@
 type: Guide
 id: guide/pi-package
 title: Pi runtime package
-description: Install and operate the official Pi coding agent runtime package (Pi 1.x from 1.0.0, verified on 1.4.0 with the 1.0.2 screens kept as the previous release), including what was verified against a real Pi, how detection reads dialogs and selectors, how resume works, where sessions may live, and what fails closed.
+description: Install and operate the official Pi coding agent runtime package (Pi 1.x from 1.0.0, verified on 1.4.0 with the 1.0.2 screens kept as the previous release), including the per-launch extension that reports the session id and prompt acceptance without changing the Pi config home, what was verified against a real Pi, how detection reads dialogs and selectors, how resume works, where sessions may live, and what fails closed.
 source_kind: manual
 intents: [setup, update, debug, help]
 ---
@@ -26,18 +26,19 @@ Since release 0.34.2 every Linux daemon archive ships the Pi package as
 Installing it with `--catalog` makes it an official package; see [installing
 official packages](runtime-packages.md#install-official-packages-from-a-release).
 
-From a checkout, build the archive and install it with the digest it prints:
+From a checkout, build the deterministic archive and install it with the
+release's signed catalog (`runtime/runtime-catalog.json` from the extracted
+daemon archive of the same release). A normal host refuses a `pohunek.*` package
+id by explicit digest (`package_id_reserved`), so a modified checkout is tested
+through the plugin kit's isolated `smoke`/`prove` root, which installs a
+throwaway anchor only beside its own copy of the daemon:
 
 ```bash
 cargo xtask package build runtime-packages/pi --output pi.tar.zst
-pohunek plugin install ./pi.tar.zst --sha256 sha256:<digest> --yes
+pohunek plugin install ./pi.tar.zst --catalog runtime/runtime-catalog.json --yes
 pohunek host inspect local --json
 pohunek session new --agent pi --input "Refactor the parser."
 ```
-
-That trust is local and explicit: the digest you supply authorizes those exact
-bytes, and such an install is never official. The runtime id `pi` is not
-reserved, so either way of installing serves it.
 
 ## What the package declares
 
@@ -76,13 +77,22 @@ reserved, so either way of installing serves it.
   other own confirms (missing cwd, session import) are covered by screens from
   earlier releases only; a confirm no rule matches reads as Pi's record says. Pi 1.0.x prints no probe
   and is read from the screen alone.
+- Failed turns: Pi settles a turn that ended on a provider error with
+  `state=error` and the error's first line as the record's `msg`. pohunek maps
+  that line to a closed reason class (`credential`, `rate_limit`, `overloaded` or
+  `other`) and drops the text: it never reaches a log, an event or the wire. The
+  activity stays the closest existing state (`idle`: Pi is at its prompt) and the
+  failure is the session condition `agent_error` (`class` and the time of the
+  report); `session list`, `session inspect`, `session wait` and the
+  `agent_state` event carry it, the derived session state reads `error`, and it
+  clears on the next turn.
 - Blocked input: fire-and-forget `session.input` is refused with
   `session_input_blocked` while Pi reads `blocked` (`refuse_while_blocked = true`
   in the descriptor), so plain text cannot answer a dialog the operator never
   saw; answer it in an attached terminal (`pohunek attach`).
 - Known limits: a dialog drawn with `ctx.ui.custom()` has no screen rule and
   reads as Pi's record says (working during a run); the branch-summary busy
-  border reads `idle`, as Pi declares it; `error` reads as `idle`; a Pi nested
+  border reads `idle`, as Pi declares it; a Pi nested
   under a shell session is answered by the worker that lists Pi's `[process]`
   matchers, and stays screen-only below a worker that predates that list; a profile
   that sets `PI_PROGRAM_STATUS=0` also gives screen-only detection. A client's
@@ -97,7 +107,11 @@ reserved, so either way of installing serves it.
   runs `pi --name <name>` at launch and resume. See [Session name](#session-name).
 - Native reference: `strategy = "assigned"`. The
   daemon generates a UUID, starts `pi --session-id <id>` (Pi creates the
-  conversation with that id), and resumes with `pi --session <id>`. No integration hook is involved.
+  conversation with that id), and resumes with `pi --session <id>`. The
+  injected extension confirms the same id from Pi's own process. A `/reload`
+  re-reports it and keeps the active identity (the real-Pi test covers that);
+  in-agent `/new`, `/resume` and `/fork` also start the extension runtime, but
+  no real-Pi scenario covers those switches yet.
 - Existence check: before resume the daemon looks for a regular file
   named `*_<id>.jsonl` in a project directory below
   `$PI_CODING_AGENT_DIR/sessions/` (default `~/.pi/agent/sessions/`). Pi writes
@@ -193,6 +207,48 @@ reserved, so either way of installing serves it.
   frame. Process matchers accept the kernel name `pi` (Pi
   retitles its process shortly after start) and `node` running
   `…/coding-agent/dist/bundle/cli.js` for the first moments.
+
+## Hook delivery
+
+Package 1.5.0 declares `[integration] handler = "pi-launch-hook-v1"` and
+`hook_schema = "identity-prompt-v1"` (runtime feature
+`integration-pi-launch-hook-v1`, daemon 0.46.0 or newer; an older daemon refuses
+the package through the feature gate). Pohunek installs nothing into the Pi
+config home. Every create and resume writes the extension
+`launch-input.pi-pohunek.js` (0600) into the session's private launch-input
+directory and starts Pi with `-e <extension>` after the profile arguments and
+before `--session-id`/`--session`. Pi loads explicit `-e` paths beside the
+extensions it discovers, and `--no-extensions` does not drop them, so a user's
+own extensions keep running and a profile cannot switch the injected one off.
+
+Inside Pi the extension reports from the root process itself: `session_start`
+sends the id from `ctx.sessionManager.getSessionId()`, `input` from an
+interactive or RPC prompt sends `prompt_accepted` before the agent processes it,
+and `session_shutdown` releases the claim except on `/reload`, where the
+replacement runtime keeps it. Pi fires `input` for its positional
+initial prompt too, so the first prompt also carries an acceptance mark. A
+`/reload` starts the extension runtime again and reports `session_start
+reload`; the old reload shutdown does not release the claim and the new
+runtime re-reports the same id, so the identity survives. The worker verifies
+each report with
+`RootInProcess`: only the PTY root, only while it keeps the PID and kernel start
+identity the worker started, and only when the kernel peer of the report is that
+root. A descendant can never speak for it. The extension draws nothing and
+reports no activity, so Pi's program-status records and screen rules keep
+deciding `working`, `idle` and `blocked`.
+
+`integration install` writes no hooks (`--skill` still installs the skill),
+`status` reports `current` with no expected asset paths, `uninstall` reports
+`not_installed`, and the doctor reports neither `hooks_not_installed` nor
+`install_drift`. The extension is compiled into the daemon, so the package
+keeps its two descriptor files and there is no package asset that can drift.
+
+Package 1.4.0 declares no integration, while 1.5.0 names the launch hook. The
+selection rule lets the launch hook coexist with a retained 1.4.0-style
+version: the older version never installed an asset, and the launch hook writes
+only session-private input, so a live 1.4.0 session keeps its pin while 1.5.0
+serves new sessions. A package scenario with a live retained session covers the
+move.
 
 ## Session name
 
@@ -293,7 +349,9 @@ minimum) and 1.4.0 (the lock; its tarball integrity equals
   installed package: launch, idle and working detection, input, stop, resume,
   adoption of a live session and resume of a
   stopped one by a daemon that restarted (only the first turn reaches the
-  stub), refusal without a session file, an
+  stub), refusal without a session file, a user extension loaded beside the
+  injected one with prompt acceptance recorded, a `/reload` that keeps the
+  reported identity, the positional initial prompt's acceptance, an
   extension dialog and the project trust prompt read `blocked`, a session kept
   in `PI_CODING_AGENT_SESSION_DIR` resumes, and a `sessionDir` setting or the
   `--session-dir` flag refuses the launch. A loopback chat-completions stub

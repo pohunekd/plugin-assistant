@@ -216,8 +216,12 @@ expanded). The pieces fit together like this:
   own process has reaches no agent, unless the daemon's environment allowlist
   forwards it.
 - **Hooks.** Native session ids, subagent lifecycle and notifications reach the
-  daemon through hooks that live in the agent's config home, so every home an
-  agent can run with needs them. `pohunek integration install --agent claude
+  daemon through hooks. The Claude and Codex packages inject them into every
+  launch, so their homes need no install
+  ([Claude](../guides/claude-package.md#hook-delivery),
+  [Codex](../guides/codex-package.md#hook-delivery)); hooks of an older package
+  live in the agent's config home, so every such home an agent can run with
+  needs them. `pohunek integration install --agent codex
   --profile work` installs into the home that profile launches with, and
   `--all-profiles` into every distinct home of the runtime (its own and each
   profile's). `integration status` and `doctor` take the same selectors, and

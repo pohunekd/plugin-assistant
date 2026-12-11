@@ -25,7 +25,35 @@ sets the provider and the port for the CLI, the daemon and Rust clients alike:
 providers = ["netbird"]   # or "tailscale"
 port = 18722
 status_timeout_secs = 10  # optional
+read_connect_timeout_ms = 1500  # optional; read-only connect and resolution, 100..=10000
+read_deadline_ms = 3000         # optional; per-request read-only deadline, 100..=60000
+connecting_stale_secs = 10      # optional; how long a Connecting peer stays dialable, 1..=120
 ```
+
+- `read_connect_timeout_ms` and `read_deadline_ms` bound one single-shot
+  read-only call (`session list`, `session inspect`, `session screen`,
+  `session detection`, `host inspect`, `host governance inspect`,
+  `notifications list`, `health`/`status`, `project list`). The connect value
+  defaults to 1500 ms and the per-request deadline to 3000 ms; a deadline
+  shorter than the connect timeout is refused, and a paged read spends the
+  deadline per page, not as one total. Every other command that names a host
+  keeps the 5 s client defaults and is never cut at the read budget: waiting and
+  streaming calls, mutations, and the own-overlay-name check before dispatch. A
+  local command, read or mutation, never loads `overlays.toml`. A peer that
+  accepts the connection and never answers ends with `request_timeout` at the
+  read deadline; a provider that outlasts the connect budget during the
+  resolution of a read fails with its own `<provider>_state_unavailable` code,
+  not with a daemon timeout.
+- A peer whose provider state is `Disconnected`, or `Connecting` for longer than
+  `connecting_stale_secs` (default 10 s, measured on the provider's last status
+  update against the time the snapshot was taken), fails before dialing with
+  `host_unreachable` and the observed state in the message. `Idle` peers stay
+  dialable: the dial wakes them. One CLI invocation reads the provider status
+  once and shares it across every host it resolves; a command that outlives
+  `connecting_stale_secs` reads it again, and the daemon always reads it fresh.
+- The three keys are additive: an older binary refuses an `overlays.toml` that
+  sets one of them (`deny_unknown_fields`) and its daemon will not start, so a
+  rollback must drop them from the file first.
 
 - `providers` lists exactly one id, `netbird` or `tailscale`. Several
   entries are refused until one host can run several overlays (#1113).
@@ -51,6 +79,15 @@ status_timeout_secs = 10  # optional
   `overlay_host_ambiguous` with every peer that lists it; `host list` and
   `host discover` show them as `candidate` records without an address and with
   `reason = address_ambiguous`.
+- `host.discover` is hard-bounded at 1500 peer records: above the bound, or when
+  the reply would exceed one control line, the daemon answers
+  `host_discover_too_large`, and a peer-supplied field over its cap (`name`
+  63 B, `fqdn` 253 B, `peer_id` 64 B, `daemon_version` 32 B) is omitted and
+  named in the record's `reason` (`identity_too_large`,
+  `daemon_version_too_large`) instead of being echoed. The local record's
+  `reason` is a probe code instead: `local_probe_timeout`, `local_probe_failed`
+  or `local_daemon_error` (the probe's error detail stays in the daemon's WARN
+  log).
 - When nothing exists at `overlays.toml`, the defaults apply and the directory
   is not inspected (a symlinked or group-writable `~/.config` is fine): there
   is no configuration to trust, and a writer in an unsafe directory can only
@@ -264,6 +301,96 @@ machine (`local`, the empty route or its own overlay name) or one peer with an
 identity-pinned route, so the SDK holds no copy of the rules. The method is
 served on the local Unix socket only. `resolveHost`, `connectHost` and the remote
 form of `attachRaw` use it (`docs/public-api.md`, TypeScript SDK).
+
+## SSH hosts
+
+A machine the owner already reaches with `ssh` needs no overlay. The
+owner-private file `~/.config/pohunek/hosts.toml`
+(`$XDG_CONFIG_HOME/pohunek/hosts.toml`) names the transport of such a host:
+
+```toml
+[[host]]
+name = "box"                  # typed after --host
+transport = "ssh"
+ssh_host = "box.example.net"  # the ssh destination
+ssh_user = "owner"            # optional; becomes owner@box.example.net
+ssh_port = 2222               # optional; passed as -p
+options = ["IdentitiesOnly=yes"]   # optional; must be an admitted key, see below
+```
+
+A `transport = "overlay"` entry is also accepted and behaves exactly like an
+unconfigured name. Every connection of an SSH host runs
+
+```text
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=<s> \
+    [-p <port>] [-o <Key=Value>...] <destination> pohunek bridge
+```
+
+and `pohunek bridge` on that machine forwards its standard streams to the
+machine's owner-only daemon socket. The remote daemon therefore accepts an
+ordinary local owner connection: no listener, no new wire verb and no new
+authentication mode exist for SSH, and the only access control beyond the
+socket's own permissions is the SSH server's. Discovery is unchanged — `host
+discover` and `host list` list overlay peers only — and an SSH host is never
+resolved through an overlay, while `--all-hosts` fan-outs do include every host
+configured as SSH.
+
+**Host key policy.** The two `-o` values above are always sent first, OpenSSH
+keeps the first value it is given, and a command-line value wins over
+`~/.ssh/config`, so neither `BatchMode` nor `StrictHostKeyChecking` can be
+switched off by `hosts.toml` or by your own config.
+
+That is the whole of the guarantee. `ssh` still reads the rest of your
+`~/.ssh/config` for the destination, and a trust key set there —
+`KnownHostsCommand`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+`HostKeyAlias`, `RevokedHostKeys`, `HostKeyAlgorithms`, `ProxyCommand`,
+`ProxyJump` — is honoured, and can change which key
+`StrictHostKeyChecking=yes` accepts or where it is looked up. This client does
+not read, police or override that file: whoever sets such a key there has
+decided what that `ssh` trusts, and this transport's pinning does not reach it.
+
+
+The `options` list is an allowlist of keys that cannot influence which host key
+the `ssh` client trusts: `ConnectionAttempts`, `ServerAliveInterval`,
+`ServerAliveCountMax`, `TCPKeepAlive`, `IdentityFile`, `IdentitiesOnly` and
+`CertificateFile` (`pohunek_client::ADMITTED_OPTION_KEYS`).
+Every other key is refused when the file is read with `ssh_option_not_allowed`,
+which names the key and never a value from the file; that includes
+`StrictHostKeyChecking`, `BatchMode`, `UserKnownHostsFile`,
+`GlobalKnownHostsFile`, `KnownHostsCommand`, `HostKeyAlias`, `RevokedHostKeys`,
+`VerifyHostKeyDNS`, `CheckHostIP`, `UpdateHostKeys`, `HostKeyAlgorithms`,
+`ProxyCommand` and `ProxyJump`. There is no opt-in: a denylist of trust keys
+would go stale with the next OpenSSH release, so the list is built the other way
+round. A key the transport emits itself is refused the same way: `ConnectTimeout`
+is derived from the caller's connect budget and sent first, so an entry value
+would be shadowed without a word. A host this account does not know yet is added
+to the file `ssh` reads for it — by default `~/.ssh/known_hosts` — after the
+fingerprint is verified out of band; this client never trusts a key on the
+owner's behalf and never writes `known_hosts`.
+
+The file follows the `overlays.toml` rules: absent means no configured host and
+nothing is inspected; when it exists, the directory path holds no symlink and is
+owned by you and not writable by other accounts, and the file is a regular file
+owned by you with mode `0600`, UTF-8, at most 64 KiB, no unknown key, at most 64
+entries. A refusal is `host_configuration_invalid` and names the file and at
+most a line number. A local command never reads the file, and a host configured
+as SSH never consults the overlay, so neither a broken overlay nor a broken
+`hosts.toml` can break the other route. A missing `ssh` client is
+`ssh_unavailable`.
+
+The account of the SSH session must own the remote daemon's socket, and the
+release's `pohunek` binary must be on that session's `PATH`, because the ssh
+server runs `pohunek bridge` there.
+
+```bash
+pohunek --host box session list
+pohunek --host box attach s-01J00000000000000000000000
+pohunek notifications watch --all-hosts
+```
+
+An SSH host answers every command as an overlay peer does, including `--json`,
+the `attach` menu, `Ctrl-]`, the automatic reattach after a dropped stream and
+the per-host `--all-hosts` output.
 
 ## macOS hosts
 

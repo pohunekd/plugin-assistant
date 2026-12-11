@@ -43,7 +43,7 @@ protocol 3 spelled it `runtime_id`; protocol 5 accepts only the current spelling
 and no adapter translates the old one. Do not downgrade one peer independently.
 
 Managed Codex and Claude hook assets carry
-`POHUNEK_INTEGRATION_VERSION=17`. `pohunek service upgrade` reinstalls the
+`POHUNEK_INTEGRATION_VERSION=18`. `pohunek service upgrade` reinstalls the
 ones it lists and reports each result; follow "Managed hook assets after an
 upgrade" below for every other install. An older hook still sends the old
 key, which the daemon rejects, so its native-identity reports are lost until the
@@ -181,7 +181,11 @@ Codex runtimes with the release's managed hooks. It starts a stopped and a live
 Claude session, then runs `pohunek service check` and one
 `pohunek service upgrade` of the new build without `--accept-runtime-loss`. The
 step installs the release's official packages, pins every host profile to them,
-and reinstalls the hooks. The test asserts that the live session is adopted by
+and reinstalls the hooks of every config home that holds them: a release that
+writes the Claude hook scripts into the config home leaves that home in the
+plan, while a release that injects them per launch writes none, so its home is
+not reinstalled and every launch keeps delivering the hooks. The test asserts
+that the live session is adopted by
 the same worker and keeps `screen`, `input`, hook reports and notifications
 working, that the stopped session resumes with a plain `resume`, which must
 succeed, onto the package digest its profile names, that `stop` and a plain
@@ -1407,9 +1411,10 @@ the preflight reports them as `adoptable`:
    installed into `~/.codex` or `~/.claude` stay removable after the upgrade
    with `pohunek integration uninstall --agent codex` or
    `pohunek integration uninstall --agent claude`, which need no package.
-   After the upgrade, install the hooks again only after the package:
-   `pohunek integration install --agent claude` (or `codex`) is refused while
-   no package serves the runtime.
+   After the upgrade, install the package first: `pohunek integration install
+   --agent claude` (or `codex`) is refused while no package serves the runtime,
+   and the current Claude and Codex packages inject their hooks per launch, so
+   they need no hook install.
 4. Run `pohunek service check` with the new release's binaries: the sessions
    launched from the package are `adoptable`.
 

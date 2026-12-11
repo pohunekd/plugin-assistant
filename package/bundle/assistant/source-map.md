@@ -47,8 +47,9 @@ Current CLI and command surface:
 - `crates/cli/src/commands/setup_host.rs`
 - `crates/cli/src/commands/setup_assistant.rs`
 - `crates/cli/src/commands/upgrade_assistant.rs` — the assistant package step of
-  `pohunek service upgrade`: gate, owner hold, install through the index path of
-  `setup_assistant.rs`, and the `assistant.install` outcome.
+  `pohunek service upgrade`: gate, owner hold, the one listed-digest decision
+  of `setup_assistant.rs` (`decide`), install through its index path, and the
+  `assistant.install` outcome.
 - `crates/cli/src/commands/assistant/mod.rs` — the `assistant_package_missing`
   recovery: a local launch plans through `setup_assistant.rs` against the
   daemon's core version, installs through the daemon's signed plugin index
@@ -166,8 +167,21 @@ Release packaging and contributor verification:
   per-test timeout, JUnit report), and the flaky-test policy
   (`flaky-result = "fail"`; retries on `heavy` only).
 - `.cargo/config.toml` — `cargo t`/`cargo ti` select fast unit and integration
-  tests; `cargo tw` keeps the full suite; `cargo ta` runs `cargo xtask
-  affected`. Fast loops do not replace full gates.
+  tests; `cargo tw` keeps the full suite. Fast loops build no `--all-features`
+  and do not replace full gates; no linker is configured, since the toolchain
+  already links this target with its bundled `rust-lld`.
+- `scripts/affected` — the local loop's classifier (`cargo ta` used to be the
+  `cargo xtask affected` alias, which had to compile xtask, cli and the daemon
+  chain first). It maps a
+  changed path to the member that holds it (and to `xtask`, whose ratchet and
+  guard tests scan `crates/`), escalates a manifest, an unmapped path, and the
+  official package and compatibility trees to every test, selects nothing for
+  the reviewed non-Rust allowlist, lists the out-of-package paths of the
+  reviewed rules that select members, closes the selection over the reverse
+  dependencies plus one dev-dependency hop, and runs `cargo nextest run
+  --profile fast -p <package>...`. It selects a superset of `cargo xtask
+  affected`'s rules and a test in `crates/xtask/src/affected/mod.rs` proves it
+  over every tracked path.
 - `crates/xtask/src/affected/` — `cargo xtask affected`: maps changed,
   staged, unstaged, and untracked files to workspace packages, closes them over
   their reverse dependencies (a dev-dependency for one hop), and runs `cargo t`
@@ -388,8 +402,8 @@ Release packaging and contributor verification:
   final install or upgrade makes, then runs `pohunek service install|upgrade`:
   `install` while `pohunek service status --json` reports a pending install
   transaction or no `service.toml` exists, `upgrade` otherwise. Before any of
-  that, and before running any archive binary, it supports only Linux x86_64
-  and native macOS arm64 hosts and verifies the archive `MANIFEST`: daemon
+  that, and before running any archive binary, it supports only Linux x86_64,
+  Linux aarch64 and native macOS arm64 hosts and verifies the archive `MANIFEST`: daemon
   component, target matching the host, macOS minimum version, every member
   present, a regular file, unmodified, and not writable by another account.
 - `docs/knowledge/runbooks/install-on-macos.md` — macOS install (Homebrew and archive),
@@ -454,6 +468,11 @@ Release packaging and contributor verification:
 - `scripts/ci-evidence` — verifies successful Actions jobs and steps for an
   exact commit, with optional dispatch; accepts the evidence run's union
   with every recorded source run.
+- `scripts/ci-push-base` — picks the diff base of a `push` run's paths
+  filter: the head of the newest older green `main` push run (a failed run
+  never evaluated the job, a re-run never diffs from a newer commit), so a
+  merge whose pending run a later push replaced (#1209) is still covered;
+  widens (never narrows) when no such run exists or the history is unreadable.
 - `scripts/ci-reuse` — decides which jobs a `tier=main` delta dispatch or a
   `main` push reuses from the newest green legs of same-tree runs of this
   repo (PR, push, tier=main dispatch, within 24h, fork never, recorded
@@ -564,6 +583,16 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/session/hooks.rs`
 - `crates/daemon/src/session/detector.rs`
 - `crates/daemon/src/session/reconcile.rs`
+- `crates/daemon/src/session/reconcile/adoption.rs` — startup discovery,
+  adoption of a live worker, and the classified record of one that cannot be
+  adopted.
+- `crates/daemon/src/session/reconcile/loss.rs` — loss classification and the
+  running-loss compensation of an unfinished create.
+- `crates/daemon/src/session/reconcile/recovery.rs` — importing a worker's
+  identity and native reference into the durable recovery binding.
+- `crates/daemon/src/session/reconcile/removal.rs` — removal intents, cleanup
+  confirmation and terminal generation retirement.
+- `crates/daemon/src/session/reconcile/tests.rs` — the reconciliation scenarios.
 - `crates/daemon/src/session/reconcile/upgrade_preflight.rs` — per-session
   adoption verdicts from the store, journals and process table, without a
   worker socket.
@@ -608,6 +637,10 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/integration/handler.rs`
 - `crates/daemon/src/integration/homes.rs`
 - `crates/daemon/src/integration/provider_handlers.rs`
+- `crates/daemon/src/integration/codex_launch.rs` — `codex-launch-hook-v1`: the per-launch `--no-daemon -c hooks=<inline table>` override that registers the managed Codex hooks with their `SessionFlags` trust records, the `hooks` key conflict refusal, and the legacy-registration and `features.hooks = false` inspection behind `legacy_hooks_installed` and `codex_hooks_feature_disabled`.
+- `crates/daemon/src/integration/claude_launch.rs` — `claude-launch-hook-v1`: the per-launch Claude hook document passed with `--settings`, the `--settings` conflict refusal, and the legacy-registration and `disableAllHooks` inspection behind `legacy_hooks_installed` and `claude_hooks_disabled`.
+- `crates/daemon/src/integration/pi/mod.rs` — `pi-launch-hook-v1`: the per-launch Pi extension passed with `-e`, its install/status/uninstall shape, and the `RootInProcess` identity and prompt-acceptance contract it relies on.
+- `crates/daemon/src/integration/pi/extension.js` — the Pi extension compiled into the daemon: root-process identity, release and prompt-acceptance reports with a bounded worker socket and hook trace.
 - `crates/daemon/src/integration/reporter.rs`
 - `crates/daemon/src/integration/uninstall.rs`
 - `crates/daemon/src/integration/assets/codex/pohunek-agent-state.sh`
@@ -650,6 +683,7 @@ Agent runtime and profile resolution:
 - `crates/daemon/src/detect/manifest/mod.rs`
 - `crates/daemon/src/detect/manifests/shell.toml`
 - `crates/terminal/src/screen.rs`
+- `crates/terminal/src/links.rs`
 
 Runtime package archive format:
 
@@ -837,7 +871,24 @@ Protocol contracts and transport:
 - `crates/client/src/discovery.rs`
 
 - `crates/client/src/lib.rs`
+- `crates/client/src/local_socket.rs` — `local_socket_path()` and its typed
+  `LocalSocketUnresolvable`, `LocalSocketPathInvalid` and `LocalSocketUnsafe`
+  errors, resolved and verified through `crates/paths/src/lib.rs`.
+- `crates/protocol/src/subscription.rs` — `SubscribeParams`, the
+  `subscription_lagged` and `heartbeat` event payloads and the
+  `subscribe_heartbeat` capability.
+- `crates/daemon/src/api/handler/subscribe.rs` — `subscribe` params and the
+  `heartbeat_ms` bounds check.
 - `crates/client/src/overlay_config.rs`
+- `crates/client/src/ssh.rs` — `hosts.toml`, the fixed `ssh` command line with
+  its strict host key policy, the `ADMITTED_OPTION_KEYS` allowlist an entry's
+  `options` is checked against, and the spawned `ssh <destination> pohunek
+  bridge` stream.
+- `crates/cli/src/hosts.rs` — the per-invocation `hosts.toml` cache and the SSH
+  route lookup the CLI and its completion use.
+- `crates/cli/src/commands/bridge.rs` — `pohunek bridge`, the remote half of an
+  SSH host: the owner-only daemon socket forwarded to the process's standard
+  streams.
 - `crates/client/src/notifications.rs`
 - `crates/client/src/transport.rs`
 - `crates/client/src/error.rs`
@@ -886,6 +937,7 @@ Workspace crates by role (every workspace crate has an entry in this map;
 - `crates/platform/src/lib.rs` — operating-system contracts shared by the daemon
   and the session worker: process facts, peer identity, the service supervisor.
 - `crates/terminal/src/lib.rs` — VT screen tracking and attach compositing.
+- `crates/terminal-ghostty-sys/src/lib.rs` — safe bindings to the pinned libghostty-vt C ABI (issue #2538); the only crate allowed `unsafe`, linked by `pohunek-terminal`'s `libghostty` feature.
 - `crates/service-config/src/lib.rs` — typed `service.toml` and the upgrade
   preflight reports.
 - `crates/shape-guard/src/lib.rs` — dev-only persisted-shape guard helpers.

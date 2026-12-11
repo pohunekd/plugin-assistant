@@ -17,8 +17,27 @@ inspect with `pohunek session inspect`, list with `pohunek session list`, send
 input with `pohunek session input`, stop with `pohunek session stop`, and attach
 with `pohunek attach`.
 
+Exactly one attached client owns a session's PTY size and input; other attached
+clients are viewers whose input is dropped and whose resize is refused. The
+owner and the attached clients are visible on `pohunek session inspect`
+(`attach_ownership`). A viewer attach prints a notice in the CLI. A disconnected
+owner's grace lapses on the daemon's own timer at the deadline, so a connected
+`auto` client is promoted and the worker learns the role before a later
+terminal query is answered. A reattach
+after a short outage replays only the missing output instead of repainting
+the whole screen; a replay range that would answer a terminal query or fire
+a side effect again falls back to the repaint instead (the listed query
+shapes: an OSC whose payload ends `?`, a CSI `c` or `n` final, a DECRQM, the
+kitty `?u` query, XTVERSION, the XTWINOPS report queries
+`11`/`13`/`14`/`15`/`16`/`18`/`19`/`20`/`21` t, a DECRQSS or XTGETTCAP, or an
+`OSC 52`/`OSC 9`/`OSC 777` payload), as does a sequence straddling the resume
+point however far back its head starts, and a boundary the retained bytes
+cannot prove clean of an evicted sequence head.
+
 Automation can observe a managed terminal without attaching. Use
-`pohunek session screen <target> --json` for one rendered snapshot,
+`pohunek session screen <target> --json` for one rendered snapshot (its optional
+`links` array lists the `http(s)` URLs in the text and the OSC 8 hyperlinks with
+their first cell; they are data only, nothing opens a URL),
 `pohunek session detection <target> --json` for the active detector's region
 previews and complete supported region-kind set,
 `pohunek session read <target> --source recent --lines 100 --json` for the newest
@@ -26,6 +45,10 @@ bounded current-screen text. Current workers safely report `source_used:
 "visible"` for recent, unwrapped, and detection requests because they do not
 expose scrollback or soft-wrap metadata; `alternate_screen` remains truthful.
 `pohunek session output <target> --json` for a bounded newest retained tail,
+`pohunek session search <regex> --json` for a bounded, capped regex search
+across the retained rings of one, several, or every live session on a host
+(each hit carries the match cursor to jump to with `session output`; an
+`--all-hosts` run walks every reachable daemon),
 and `pohunek session wait <target> --state ... --timeout-ms <1..8000> --json`
 (any legacy predicate flag selects this mode) for one bounded
 state/activity/terminal/output change of one session. Continue output with the exact
@@ -50,7 +73,9 @@ next turn event of one or more sessions, `turn_completed`, `turn_error`, `agent_
 the call when no cursor is given), bounded by an agent-chosen `timeout_ms`
 (daemon default 5 minutes, ceiling 30 minutes, both set by `service.toml`
 `[waits]`; a longer request fails with `session_wait_limit_exceeded`). Every result carries the next `cursor` and, for
-every target, `state`, `activity`, `last_output_at`, `output_advanced` (output
+every target, `state`, `activity`, `agent_error` (the closed reason class and
+time of a turn that ended on a provider error), `last_output_at`,
+`output_advanced` (output
 since the cursor), and `turn_started_at`, so a timeout still tells "still
 working" from "stuck". Chain waits with the returned cursor; an event recorded
 between two waits is returned by the next one. `cursor_reset` means the cursor
@@ -146,7 +171,8 @@ arrives before Enter, Enter is not written and the call fails with
 `session_input_not_submitted`; the typed text may remain in the input box
 because arbitrary TUIs cannot retract it. A deadline that is not longer than the submit delay, or that or a shutdown arrives before the body is written, writes nothing (`session_input_timeout`, `daemon_shutting_down`). An `idle` target on delayed framing
 counts only after `working` evidence above the boundary, since the prompt box
-reads as idle until Enter is written; `--until working` confirms the agent
+reads as idle until Enter is written;
+`--until working` confirms the agent
 started on the input, and a success carries `submitted: true`. On a session whose manifest declares a program status source (Claude, Codex, Pi), activity from the process watcher (output such as the startup banner or the composer repainting the typed text) never counts as `working` here, nor as the `working` evidence an `idle` target requires, and `prompt_delivered` ignores it too. Zero-delay waited
 input reserves the exclusive worker write first, then captures its causal
 boundary immediately before the prepared atomic two-fragment plan starts. A
@@ -294,6 +320,10 @@ reports whether the agent started working on it within that window as
 the session is kept either way, and a delivery that fails before the submit is
 written rolls the create back as above. A host whose daemon does not advertise
 `session_new_input_ack_supported` is refused before the session is created.
+A kept create whose agent is `blocked` on a dialog and whose initial input is not
+yet delivered prints a `waiting on a dialog` line in the human output, with or
+without `--input-ack-timeout-ms`; it names `pohunek session screen <id>` and
+`pohunek attach <id>` (`<host>/<id>` for a session on another host).
 
 A session launched from a profile that declares options records the choice of
 every option it launched with, defaults included: `agent_options` on
@@ -324,6 +354,13 @@ the complete value; presence also matches an empty value. Metadata filters
 combine with each other and existing session filters using AND semantics. Keys
 and values remain opaque strings and use the same validation as
 `session.set_metadata`. Every client of the protocol window can send these predicates.
+
+`session.list` orders sessions by id and takes `limit` and `cursor` (the id of the
+last session of the previous page). A set that does not fit one control line is
+refused with `session_list_too_large`; `pohunek session list` and the Rust SDK
+`Client::session_list` page through the set themselves, 200 sessions at a time and
+fewer when the daemon says the page is too large. The TypeScript SDK does not page
+yet (tracked in #2570).
 
 The CLI exposes these predicates as repeatable `pohunek session list
 --meta-eq key=value` and `--meta-has key` options. Equality splits on the first
@@ -433,8 +470,12 @@ turn is dropped when the session is `working` as its window ends.
 
 The projector emits a `turn_completed` turn event for every session whose
 activity goes `working` to `idle`, so runtimes without managed hooks report
-turns too. It reports nothing for a turn that ends `blocked`, for an idle that
-no `working` preceded, or when the session works again inside the debounce
+turns too. A turn that ended on a provider error also settles as `idle`, and
+the projector reports it as a `turn_error` instead: the session carries
+`agent_error`, so a waiter of `turn_error` wakes while a waiter of
+`turn_completed` does not. It reports nothing for a turn that ends `blocked`, for an
+idle that no `working` preceded, or when the session works again inside the
+debounce
 window. A hook report of the same turn may add one more turn event for a waiting
 `session.wait_turn`.
 
@@ -562,10 +603,44 @@ is therefore one more completed turn: the record stays `completed`, takes a new
 revision, and its `updated_at_ms` and `finished_at_ms` are the time the stop
 reached the worker, while `started_at_ms` keeps the first run. The record is the
 newest terminal one for the history bound, so a chatty child stays in recent
-history and the oldest other terminal child drops first. A Codex child shows as
-`running` only between its start and its next stop: a follow-up or a resumed
-turn is recorded when it ends, not while it runs, because Codex fires no hook
-at the start of every such turn (a `multi_agent_v2` follow-up fires none). A stop older than the recorded claim, as a delayed hook of an
+history and the oldest other terminal child drops first. Codex also fires
+a `PreModelRequest` hook before every model request, and for a child's request
+the input carries its `agent_id` and `agent_type`. The Codex state hook reports it as a
+start of that child, so a follow-up or a resumed turn reopens a terminal row as
+`running` (a start newer than the recorded claim does that, keeping the row's
+first start, parent and type) and the turn's stop completes it again. A request
+without an `agent_id` is the root's and claims nothing. A turn that is
+interrupted fires no `SubagentStop`. When the interrupt lands while a model
+request is streaming, that request ends with a `PostModelRequest` of status
+`cancelled`, and the hook reports it as a stop with the outcome `cancelled`, so
+the row ends as `cancelled` and not `running`. A `PostModelRequest` that completed
+claims nothing, because it ends one request and not the turn. A request that
+failed ends with status `failed` and no `SubagentStop`; the hook reports it as a
+stop with the outcome `failed`, and a retry of the same turn fires its own
+`PreModelRequest`, which reopens the row (subject to the ordering window below).
+Two endings
+still leave a reopened row `running` until a later stop or the end of the runtime
+(which retires it as `lost`): an interrupt that lands while a tool runs, because
+that turn's last request already completed and no hook fires on the abort; and a
+child closed while its request runs, whose cancelled
+`PostModelRequest` is delivered only when its async hook starts before the
+process exits. Both hooks are registered `async`, because Codex awaits a
+synchronous `PreModelRequest` hook before it sends the request and holds tool
+dispatch for a synchronous `PostModelRequest` hook. Claims are ordered by the
+sequence the hook script reads from the monotonic clock once its interpreter has
+started, which Codex does not tie to the event: an async hook does not wait for
+the other hooks. A `PreModelRequest` whose interpreter starts later than the
+whole request, as under heavy host load, therefore reopens a row that the turn's
+stop already completed and leaves it `running` until a later stop or the end of
+the runtime. The same happens when a request ends within about 15 ms of its own
+`PreModelRequest`, as a stream that fails to open does: if the cancelled or
+failed `PostModelRequest` is read before that `PreModelRequest`, the row ends as
+`cancelled` or `failed` and is then reopened as `running`, and a turn that gave
+up without a stop leaves it `running` until a later stop or the end of the
+runtime. A cancelled or failed `PostModelRequest` that is read after the
+`PreModelRequest` of an immediately following turn shows that turn as
+`cancelled` or `failed` until its stop. The exact order needs `turn_id` on the
+subagent claim, which is not taken. A stop older than the recorded claim, as a delayed hook of an
 earlier turn is, changes nothing. The rule belongs to the reporting provider,
 so a shell session that hosts Codex gets it too.
 
@@ -863,9 +938,38 @@ Protocol 3 connections never receive `background_state`, and their session
 objects carry no `background` key. The field and the event are current-version
 additions; see the protocol window in `docs/public-api.md`.
 
+A turn that ended on a provider error is a session condition, not a finished
+turn. A program may report it itself on OSC 7501: Pi settles a failed turn with
+`state=error` whose message is the error's first line, and pohunek maps that
+text to one of four closed reason classes — `credential` (a rejected, expired or
+missing credential), `rate_limit` (a rate, quota or usage limit), `overloaded`
+(the provider was unavailable or overloaded) or `other` — and never puts the
+program's text on the wire. The activity keeps the closest existing state,
+`idle`, because the program is at its prompt; the condition is
+`agent_error: {class, at_ms}` on `session.list`, `session.inspect`, the
+`agent_state` event and the `session.wait` turn progress, and the derived
+session condition reads `error` instead of `running`, so a manager, a board or a
+tray sees the failed turn without reading screens. It clears on the next turn: a
+`working` edge drops it, and a completed turn after it never keeps a stale
+error; a restated `working` of the same turn is not an edge and does not clear
+it. The daemon keeps it in memory only and never stores it, so after a daemon
+restart the field is empty until the program or hook reports the condition
+again. Pi reports it on OSC 7501. Claude Code reports it through
+its managed `StopFailure` hook: the typed `error` is mapped in the hook to the
+same closed classes (`rate_limit` to `rate_limit`, `overloaded` to `overloaded`,
+`authentication_failed` and `billing_error` to `credential`, every other value to
+`other`), a payload with no `error` names no class, and `error_details` and
+`last_assistant_message` are never read, so provider text never reaches the
+daemon, a log or the wire. A hook report applies only to a turn the daemon still
+holds; a report that names no live turn sets no condition and leaves its turn
+signal alone. Codex reports only `Stop`, so a failed turn of it is
+still read from its activity or its screen. The shared contract accepts the same
+fields from a runtime package once it has a structured signal.
+
 Human-readable `pohunek session list` shows the `STATE` column as the one
 state the client derives from `state` and `runtime.state` (`crashed` for any
-lost runtime, proven or not; the runtime state itself while a live session's
+lost runtime, proven or not; `error` for a live session whose last turn ended
+on a provider error; the runtime state itself while a live session's
 runtime is `reconnecting`, `conflict` or `incompatible`; `unknown` for a runtime
 state the client does not know). A footer line `lost <id>: <cause>; <recovery>`
 follows the table for each crashed session, and `session inspect` prints the
@@ -911,14 +1015,14 @@ The durable session record keeps the active agent the worker journaled, with
 whether it was reported or observed, so a daemon restart restores it even after
 the worker's claim expired. A bound `session.report_agent` or
 `session.release_agent` (it carries `pid` and `monotonic_sequence`) is
-forwarded into the worker of a live session that negotiated worker protocol 8:
+forwarded into the worker of a live session that negotiated worker protocol 8 or newer:
 the worker validates the subject like a hook claim, journals it, and only then
 answers, and the daemon commits the claim the worker holds. A bound report
 therefore survives a restart whenever it is accepted, and `recorded: false`
 also covers a report the worker refused. A report that is unbound (an SDK or
-remote client, an older hook), that meets a protocol 7 worker, or whose forward
+remote client, an older hook) or whose forward
 failed is held in memory and logged once per session and cause as
-`session.active_identity.not_durable` (`unbound`, `worker_protocol_v7`,
+`session.active_identity.not_durable` (`unbound`,
 `forward_failed`; a failed forward also logs `forward_failed` at WARN, once for
 a release (it ends a memory claim and never a claim the worker journaled); an
 accepted forward whose snapshot was not read or applied in time logs
@@ -930,7 +1034,7 @@ An agent observed by procwatch is held in memory in the same way. A per-session
 commit guard and the newest committed worker identity revision order a worker
 snapshot against a forwarded commit: a snapshot read before the commit carries
 an older revision and cannot replace the forwarded identity or its release
-(#1101). A worker that predates the revision (protocol 7) gives no such order.
+(#1101).
 A record written before
 schema 10 carries no origin, and its agent counts as observed when its name
 equals the agent's own runtime: a reported agent under a profile named like
@@ -1061,8 +1165,8 @@ leaves the record untouched. A stop never accepts unconfirmed cleanup, and
 `session stop` of a `lost`, `reconnecting`, or `incompatible` session is
 refused with `session_runtime_lost`, `session_runtime_reconnecting`, or
 `worker_protocol_incompatible`. Each classification as `conflict`, `lost`,
-`reconnecting`, or `incompatible` logs one WARN, `session runtime is
-{runtime.state}: {reason}`, to `pohunekd.jsonl`.
+`reconnecting`, or `incompatible` logs one WARN, `session runtime is not
+usable`, with the fields `runtime.state` and `reason`, to `pohunekd.jsonl`.
 `incompatible` means the worker is alive but the daemon does not manage it, so
 it leaves the worker running: `worker_protocol_incompatible` when the worker
 has no compatible private protocol version, `worker_marker_legacy` when its
@@ -1228,7 +1332,32 @@ Whenever an attach attempt ends (detach, session stop, typed failure, unexpected
 EOF, or reconnect) the CLI restores normal terminal output modes after replaying
 any buffered menu output. This disables mouse and focus reporting, bracketed
 paste, alternate-screen state, and TUI cursor/scroll modes before returning
-control to the parent shell.
+control to the parent shell. When the terminal sets `OSC7577_TOKEN`, the attach
+also reports itself to the terminal through OSC 7577 on attach and sends a
+`clear=1` report on a purposeful detach, so a protocol terminal can resume the
+session (issue #2541).
+
+While a session is attached, the client also emits the session's live agent
+state to its own terminal as OSC 7501 program-status records (Rex and other
+terminals that implement the protocol render them, #2625): `working` →
+`state=working`, `blocked` with a reported wait → `state=blocked:kind=…`, the
+first idle → `state=idle`, an idle after a turn → `state=done`, a turn that
+ended on a provider error → `state=error` while the session carries
+`agent_error`, a session that
+exited or was lost for good → `state=error`, and a purposeful detach →
+`state=clear`. Every record carries `app=pohunek` and the runtime id as a
+`runtime=<worker-instance-id>` pair; provider subagents are reported as child
+records `id=sub/<subagent-id>`. The records are the attach client's own output
+and never enter the attach stream, so the agent never sees them, and the
+worker's probe answers (above) are untouched. The state comes from the
+daemon's live detection (`agent_state` events, `session.inspect`) — the client
+never reads the screen.
+
+While no owner client is attached, the session worker answers the basic terminal
+queries (DA1, DSR 5, CPR) of the program on its own, so the program does not
+wait out its query timeout during a detached start or while only viewers are
+attached (issue #2535); an owning client's terminal answers them instead,
+through the documented passthrough.
 
 Attach retries automatically after an unexpected daemon stream close. The
 settings live in `<config_dir>/attach.conf` (key=value lines, `#` comments;
@@ -1238,8 +1367,39 @@ default):
 - `attach_reconnect_seconds` is the retry window (default 20; `0` disables retry).
 - `attach_reconnect_interval_seconds` is the minimum delay between attempts
   (default 0.5).
+- Both duration keys accept at most 9007199254740991 seconds; a larger value,
+  including an infinite one such as `1e400`, is refused with a diagnostic
+  naming the key, the offending text and the accepted ceiling. The bound is a
+  product bound, not a `Duration` limit: the retry window becomes the reconnect
+  deadline with `now + window`, so a value past it would abort the attach at
+  its first unexpected stream close instead of retrying.
 - `attach_reconnect_max_attempts` caps consecutive attempts within the window
   (default 3), including failures where inspect still reports a running session.
+  The window and the attempt count belong to one outage: a reattached stream
+  that delivered session output starts a fresh pair for the next outage, so a
+  long-lived attach reconnects after every daemon restart. Streams that die
+  right after their first output stop being reset after eight in a row.
+- `attach_program_status` turns the OSC 7501 program-status emission off when
+  set to `false` (default `true`).
+- `attach_liveness_interval_seconds` is the silence before the keepalive probes
+  of a remote attach stream and the delay between them (default 10; a whole
+  number of seconds, at most 32767).
+- `attach_liveness_timeout_seconds` is the time within which a remote peer has
+  to answer before the attach stream fails and the attach reconnects (default
+  30; at least twice the interval, a whole number of seconds of at most 32767,
+  at most 127 keepalive probes, and `0` turns the detection off).
+
+The liveness bounds cover the overlay (TCP) transport only: the local
+unix-socket attach has no kernel keepalive, and a reset or a broken pipe there
+ends the attach with the I/O error it always reported. The kernel sends no
+keepalive probe while the client holds typed input the daemon has not
+acknowledged, so a stall in that state is reported only when the kernel gives
+up retransmitting, not at the liveness timeout. A reattach that delivered
+output starts a fresh reconnect window and attempt count; at most eight such
+resets may follow each other, so a path that delivers the repaint and dies at
+once still ends at `giving up`, while a stream that outlived the liveness
+timeout (or the reconnect window, when the detection is off) clears that count
+and the attach keeps reconnecting.
 
 The replacement daemon reconciles with the existing per-session worker, so
 Codex, Claude, Hermes, and plain shell sessions retain the same PTY, child PID,
@@ -1661,7 +1821,13 @@ report naming the root from any other process, a descendant included, is
 refused, and it accepts the root's report only while the root still runs the
 exact entrypoint and shebang interpreter the worker froze before spawning it.
 Every later conversation id of the root is verified the same way before it is
-journaled. On the worker path only this rule binds the root's report to the
+journaled. Under `RootInProcess` (`identity-prompt-v1`, used by the Pi package from 1.5.0
+for the extension injected with `-e`, whose
+process image cannot be pinned) it is also the PTY root alone, reporting in
+process, and the root qualifies only while it still has the PID and start
+identity the worker started; the field is rechecked for every later conversation
+id, and no image or command line is pinned. On the worker path only these root
+rules bind the root's report to the
 root's own kernel peer. Under `NamedForProvider` a hook reports as a descendant
 of the launch process, and a descendant's report naming the launch process
 counts as that process's report; every process in the agent's PTY subtree runs
@@ -1729,6 +1895,14 @@ daemon's embedded script) carries a `hook` warning on the session: its hooks may
 report nothing, so `message` names the `pohunek integration install --agent
 <agent>` command (with `--profile <name>` for a host profile's home). The
 session starts normally and an agent without installed hooks carries no warning.
+For a runtime whose handler injects its hooks per launch (the Claude package
+2.4.0, the Codex package 1.11.0), the `hook` warning instead names `pohunek
+integration uninstall --agent claude` (or `codex`) while the home still
+registers hooks an earlier install wrote (the launch then injects nothing, and
+Codex still gets `--no-daemon`), says that the user's `disableAllHooks`
+(Claude) or `features.hooks = false` (Codex) turns every hook off, or names a
+settings file the daemon could not inspect; it never names `integration
+install`.
 
 For project-aware work, prefer a registered project or repository target over an
 ad hoc directory. See [projects](projects.md) and [worktrees](worktrees.md).

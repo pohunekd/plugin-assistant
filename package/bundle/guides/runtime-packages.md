@@ -55,13 +55,15 @@ pohunek plugin install runtime/packages/pi.tar.zst --catalog runtime/runtime-cat
 pohunek plugin install runtime/packages/pi.tar.zst --catalog runtime/runtime-catalog.json --yes
 ```
 
-Current releases list the Linux x86_64 glibc and musl targets, and Apple Silicon
+Current releases list the Linux x86_64 and aarch64 glibc and musl targets, and Apple Silicon
 (aarch64-apple-darwin). `pohunek doctor` must report the
 `catalog_trust_anchor` check as `ok` first. Installing `codex.tar.zst`,
 `claude.tar.zst` or `hermes.tar.zst` makes the package the only source of that
-runtime (see [Official aliases](#official-aliases)); install the Codex or
-Claude hooks afterwards with `pohunek integration install --agent codex` or
-`--agent claude`, and the Hermes operator plugin as the
+runtime (see [Official aliases](#official-aliases)); the Codex and Claude
+packages inject their hooks into every launch, so they need no hook install (a
+Codex package before 1.11.0 or a Claude package before 2.4.0 still installs its
+hooks with `pohunek integration install --agent codex` or `--agent claude`).
+Install the Hermes operator plugin as the
 [Hermes operator](hermes-operator.md) guide describes.
 `--no-enable` stages a package until `plugin enable`. `docs/install.md` has the complete procedure.
 A `pohunek service upgrade` runs this install for the release's packages it needs
@@ -126,6 +128,12 @@ The features this core implements:
 | `prompt-arg-word-paste-v1` | 0.44.0 | `[runtime] prompt_arg` (no new key; a package that needs the bare-word rule below before it sets `prompt_arg = true` lists the feature so an older core refuses it) |
 | `package-setup-v1` | 0.45.0 | `[setup.<name>]` (see [Declaring package setup entries](#declaring-package-setup-entries)) |
 | `transcripts-cline-session-v1` | 0.45.0 | `[transcripts] parser = "cline-session-v1"` (see [Cline session manifests](#cline-session-manifests)) |
+| `integration-claude-launch-hook-v1` | 0.46.0 | `integration.handler = "claude-launch-hook-v1"` |
+| `integration-codex-launch-hook-v1` | 0.46.0 | `integration.handler = "codex-launch-hook-v1"` |
+| `integration-pi-launch-hook-v1` | 0.46.0 | `integration.handler = "pi-launch-hook-v1"` |
+| `placement-owned-helper-v1` | 0.46.0 | `[placement] owned_helpers` |
+| `assigned-reference-prefix-v1` | 0.46.0 | `[native_reference] assigned_prefix` |
+| `version-probe-prerelease-v1` | 0.46.0 | `version_probe.parser = "semver-prerelease-line-v1"` |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a
@@ -225,6 +233,30 @@ runtime declares at most one of:
   none is `descriptor_invalid`.
 - neither: the agent has no daemon to keep out (Claude Code, Pi, Hermes).
 
+`owned_helpers` declares helper processes the agent starts that leave the PTY's
+POSIX session on their own, behind the feature `placement-owned-helper-v1`:
+
+```toml
+requires = ["placement-v1", "placement-owned-helper-v1"]
+
+[placement]
+mode = "in_process"
+owned_helpers = [{ executable = "opencode-pty", argv1 = "daemon" }]
+```
+
+The list holds 1 to 4 entries, each the exact file name of the program the
+runtime starts (`[A-Za-z0-9._-]`, 1 to 64 bytes, not `.` or `..`) and the
+exact argument that program receives at `argv[1]` (1 to 256 bytes without
+control characters, not a pattern and not a prefix). The worker matches a
+process only when the kernel started it as that program — the file name of its
+`argv[0]` or its kernel task name — and put that argument at `argv[1]`. A
+helper the runtime runs through an interpreter shows
+`[interpreter, script, argument, ...]`, so its `argv[1]` is the script: the
+declaration never matches it, the process stays reported, and the descriptor
+has to declare the program that actually runs. A descriptor that
+repeats an entry is `descriptor_invalid`, as is the key without its feature's
+entry in `requires` (`runtime_feature_unsupported`).
+
 A descriptor that lists `placement-v1` must declare the table; a descriptor
 that does not list the feature is unaffected, and a `[placement]` table without
 the feature is `runtime_feature_unsupported`.
@@ -232,8 +264,16 @@ the feature is `runtime_feature_unsupported`.
 The worker checks a runtime that declares `[placement]`: a process of the
 generation that left the PTY's POSIX session and is named for the provider or
 listens is reported as `placement_escape` in `session inspect` and
-`pohunek doctor`. The check kills nothing. The report is `unobservable`, never
-clean, when the host withholds the PTY child's session or the process table, or
+`pohunek doctor`. The check kills nothing. A declared `owned_helpers` entry is
+not reported while its parent chain still reaches the PTY's session, and
+neither is a process below it; a helper whose owner ended is reparented away
+from the generation and is then reported. Every other process of the
+generation is judged as before, and the check re-reads the start identity of the
+candidate, the matched helper and the process that anchored the chain in the
+session, so a reused process id never excuses a process. The
+report is `unobservable`, never
+clean, when the host withholds the PTY child's session or the process table, when
+the parent chain of a marked process cannot be read, or
 when a process that carries the generation's marker cannot be classified (its
 listening sockets cannot be read); a process whose facts the host withholds
 cannot be attributed to the generation and is skipped.
@@ -260,7 +300,10 @@ daemon's base environment, else the default below that environment's `HOME`) and
 never expands a `~`. A runtime that names a daemon-run integration handler
 needs the table, or `integration install` answers `agent_config_home_undeclared`
 for it. A runtime without an integration (Pi) may omit it; Pi keeps declaring
-its conversation root under `[native_reference.existence]`.
+its conversation root under `[native_reference.existence]`. A launch handler
+that never reads the home makes the table informational: a missing or
+symlinked home is not a setup gap, and a `~` path for the variable does not
+refuse the launch.
 
 A runtime whose variable holds a parent of its home declares `subdir`
 (`requires = ["config-home-subdir-v1"]`): with `env = "XDG_CONFIG_HOME"`,
@@ -272,8 +315,37 @@ to `default`, unlike the XDG specification. Two runtimes are ambiguous owners of
 a home by its resolved path, so the same variable with different `subdir` values
 is not.
 
-## Launch environment
+## Generated session references
 
+A runtime that accepts a caller-chosen session id resumes through
+`[native_reference] strategy = "assigned"`: core generates the reference before
+the launch and passes it through the declared `launch_args`. An agent that only
+accepts its own id shape needs the generated value to start with its own
+literal, which `assigned_prefix` declares (`requires =
+["assigned-reference-prefix-v1"]`):
+
+```toml
+requires = ["assigned-reference-prefix-v1"]
+
+[native_reference]
+strategy = "assigned"
+assigned_prefix = "ses_"          # 1 to 8 bytes of [a-z_]
+launch_args = ["--session-id", "{reference}"]
+
+[native_reference.existence]
+check = "none"                   # an agent without a per-session file
+```
+
+Core generates `<prefix><hyphenated uuid>`, for example
+`ses_0199d0a2-7f3a-7c1e-9b02-1c2d3e4f5a6b`, stores the whole value, and passes
+it as one argv token on create and on resume. An empty prefix, one longer than
+eight bytes or one with a byte outside `[a-z_]` is `descriptor_invalid`, as is
+the key next to a strategy that generates nothing (`hook`, `none`); without the
+feature in `requires` it is `runtime_feature_unsupported`. `check = "none"`
+skips verification before a resume, so a conversation the agent dropped is
+relaunched as a fresh one under the same id: degraded, and never destructive.
+
+## Launch environment
 A descriptor sets flag environment variables for its launches and its
 version probe with `[launch_env]` (`requires = ["launch-env-v1"]`):
 
@@ -817,6 +889,43 @@ resumed or relaunched. A worker binary that predates the handshake ignores the
 newer daemon traces `handshake_missing` after each `/clear`, and a relaunch on that
 same worker binary does not change it. The payload fields, the hooks file layout and the `-c` spelling are
 unverified against a real Muse run.
+`claude-launch-hook-v1` (feature `integration-claude-launch-hook-v1`, hook
+schema `identity-subagent-v1`) delivers the hooks of `claude-hook-v1` per
+launch instead of installing them: every create and resume places the two
+Claude reporter scripts and a hooks-only settings document as launch-input
+files and passes the document with `--settings`, which Claude merges with the
+user's own settings layers. `install` writes no hooks (`--skill` still
+installs the skill), `status` reports `current` with no asset paths, and
+`uninstall` removes a `claude-hook-v1` install through its own removal rules.
+While the launch's config home still registers a command the `claude-hook-v1`
+installer owns, the launch injects nothing and carries a `hook` warning naming
+that uninstall, and the doctor reports `legacy_hooks_installed` (severity
+`warning`). Profile arguments that already set `--settings` are refused with
+`integration_launch_arg_conflict`. The details are in
+[Claude package: hook delivery](claude-package.md#hook-delivery).
+`codex-launch-hook-v1` (feature `integration-codex-launch-hook-v1`, hook
+schema `identity-subagent-v1`) does the same for Codex: every create and resume
+places the two Codex reporter scripts as launch-input files and passes
+`--no-daemon` and one `-c hooks=<inline table>` override that registers the
+seven managed hooks against them and carries their trust records under
+`hooks.state."/<session-flags>/config.toml:<event>:0:0"`, so the hooks run
+trusted as Codex's `SessionFlags` config layer beside the user's own hooks. It
+injects no `notify` and never bypasses hook trust. `install` writes no hooks,
+`status` reports `current` with no asset paths, and `uninstall` removes a
+`codex-hook-v1` install through its own removal rules. While the launch's
+`hooks.json` still registers a command the `codex-hook-v1` installer owns, the
+launch injects only `--no-daemon` and carries a `hook` warning naming that
+uninstall (doctor: `legacy_hooks_installed`). Profile arguments that already
+set the `hooks` key through `-c` or `--config` are refused with
+`integration_launch_arg_conflict`. The details are in
+[Codex package: hook delivery](codex-package.md#hook-delivery).
+`pi-launch-hook-v1` (feature `integration-pi-launch-hook-v1`, hook schema
+`identity-prompt-v1`) writes one session-private extension and passes it with
+`-e`, beside the user's own Pi extensions and without touching the config
+home. `install` writes no hooks, `status` reports `current` with no asset
+paths, and `uninstall` reports `not_installed`. Its report comes from the Pi
+root process and is verified by the schema's `RootInProcess` launch rule. The
+details are in [Pi package: hook delivery](pi-package.md#hook-delivery).
 `cline-hook-v1` (feature `integration-cline-hook-v1`, hook schema
 `identity-subagent-v1`, reference kind `id`) keeps a Cline session in the TUI's
 process tree and reports its identity and subagents. Without sandbox mode Cline
@@ -928,26 +1037,30 @@ repeating the command; the CLI never retries an install on its own.
   supplies (`sha256:<64 hex>` or the bare hex `sha256sum` prints). The archive
   carries no signature; the owner vouches for these exact bytes. This trust can
   never authorize an official runtime id such as `codex`, `claude`, or `hermes`.
-  It is also refused (with `package_runtime_not_claimable`) when the declared
+  It is refused (with `package_runtime_not_claimable`) when the declared
   runtime id belongs to a runtime id that a verified stored official index
-  has reserved (`pohunek plugin index refresh` records it); before any
-  verified index has listed `pi`, the documented Pi `--sha256` flow keeps
-  working.
-- A local install (`--sha256` or `plugin link`) refuses reserved runtime ids,
-  not a `pohunek.*` package id. The daemon applies no check to the package id
-  prefix on that path, and a package without a runtime (a context or commands
-  package) meets no reserved-id check at all. A local package therefore can
-  carry a `pohunek.*` id. The `origin` field of `pohunek plugin list --json`
-  and `pohunek plugin inspect --json` tells it apart from an official package:
-  `explicit_digest` or `link` for a local install, `official` only for a
-  package the signed catalog or the signed official index authorized. A
-  local install is refused a runtime id a recorded verified index reserves.
-  A local package installed before that reservation keeps serving, and
-  `pohunek doctor` warns with `runtime_id_reserved_by_official`. While such a
-  local package holds the runtime id, `pohunek plugin install <official id>`
-  is refused with `package_runtime_conflict`, whose `details.holder` names the
-  local package; nothing is replaced, so remove or replace the local package
-  first. Serving
+  has reserved (`pohunek plugin index refresh` records it).
+- A local install (`--sha256` or `plugin link`) refuses every package id inside
+  the `pohunek.` namespace with `package_id_reserved`, a package without a
+  runtime (a context or commands package) included: that namespace installs
+  only from the signed release catalog or the signed official plugin index. The
+  check runs before anything is written, so a dry run is refused too. The
+  release's own archive (`runtime/packages/<runtime>.tar.zst`) installs with
+  `--catalog runtime/runtime-catalog.json`; naming that same archive with
+  `--sha256` is local trust and is refused. A local
+  install additionally refuses reserved runtime ids (`package_runtime_not_claimable`).
+  The kit's isolated `smoke` and `prove` roots use their own throwaway anchor,
+  read only from beside the daemon executable, so plugin CI tests a
+  `pohunek.*` archive before admission without an override on a normal host.
+  The `origin` field of `pohunek plugin list --json` and `pohunek plugin
+  inspect --json` tells a local package from an official one: `explicit_digest`
+  or `link` for a local install, `official` only for a package the signed
+  catalog or the signed official index authorized. A local package installed
+  before a runtime id was reserved keeps serving, and `pohunek doctor` warns
+  with `runtime_id_reserved_by_official`. While such a local package holds the
+  runtime id, `pohunek plugin install <official id>` is refused with
+  `package_runtime_conflict`, whose `details.holder` names the local package;
+  nothing is replaced, so remove or replace the local package first. Serving
   refuses only the four compiled ids `shell`, `codex`, `claude` and `hermes`.
 - `--catalog <file>` authorizes an official package through the signed catalog,
   verified against the trust anchor file shipped beside the daemon (see the
@@ -1188,9 +1301,13 @@ dir = "bundle"   # package-relative directory that holds the files
   no `.` or `..` component) that the manifest lists at least one file below.
   A descriptor that combines `[context]` with a runtime group or `[commands]`
   is `package_descriptor_invalid`.
-- The package serves no runtime and declares no command, so it installs by
-  digest (`--sha256`) or `link`, never through the catalog, needs no command
-  opt-in, and never appears among the supported agents.
+- The package serves no runtime and declares no command, needs no command
+  opt-in, and never appears among the supported agents. A `pohunek.context.*`
+  id installs from the signed official plugin index (schema 2) only, because
+  the whole `pohunek.` namespace is refused to a local install
+  (`package_id_reserved`); the catalog authorizes a runtime and cannot
+  authorize a context package. A context package outside `pohunek.` installs by
+  digest (`--sha256`) or `link`.
 - The daemon verifies the package root against its archive digest each time it
   resolves the files for a request, and uses only the selected, enabled package
   of the id. The files are then read by path, so a launch pins the digest it
@@ -1236,8 +1353,23 @@ profile over it is unavailable. Pick the parser by what
 The template is literal text, not a regular expression, and an invalid or
 over-broad one (no literal next to `{version}`, an unknown placeholder, a
 repeated `{version}`) fails package validation. A pre-release banner such as
-`codex-cli 0.161.0-rc.1` never matches, so the runtime reports unsupported.
-Verify the real banner of the runtime before declaring the template.
+`codex-cli 0.161.0-rc.1` never matches `semver-line-v1`, so the runtime
+reports unsupported; declare `semver-prerelease-line-v1` for a runtime that
+reports one (below). Verify the real banner of the runtime before declaring
+the template.
+
+A banner that prints a semver pre-release, such as the build channel the
+ChatGPT desktop app bundles (`codex-cli 0.171.0-alpha.13.2`), declares
+`parser = "semver-prerelease-line-v1"` with a `line` template and
+`requires = ["version-probe-prerelease-v1"]`. It orders the release token by
+ordinary semver precedence: a pre-release sorts before the release it leads
+to, so `0.164.0-alpha.1` is below `min = "0.164.0"` while
+`0.171.0-alpha.13.2` lies inside `[0.164.0, 1.0.0)`. `min` and `below` stay
+releases: the whole pre-release line of `below` is unsupported, so
+`1.0.0-alpha.1` is refused because `1.0.0` is. A pre-release refused only
+because it precedes `min` is reported as such
+(`reports version 0.164.0-alpha.1, a pre-release of 0.164.0 that sorts below
+its runtime's supported minimum 0.164.0`), not as a broken program.
 
 A release printed as `MAJOR.MINOR.PATCH-R<n>[.<m>]` (`1.4.13-R2`) is a numeric
 revision, not a pre-release. Declare `parser = "semver-revision-line-v1"` with
@@ -1563,8 +1695,15 @@ integration differs cannot become the selected one while something still
 references the old version. The integration of a version is the pair of its
 `[integration]` handler id and hook schema id, or none; versions of one package
 are compatible only when the pairs are equal (adding or dropping an integration
-is a difference too), and a retained version whose descriptor or root cannot be
-read counts as incompatible.
+is a difference too), with two exceptions: `claude-hook-v1` and
+`claude-launch-hook-v1`, and `codex-hook-v1` and `codex-launch-hook-v1`, with
+the same hook schema are compatible, because a launch of the launch delivery
+injects nothing while the install delivery's hooks are registered, so a session
+of either version reports exactly once; and a
+handler that injects its hooks at launch is compatible with a version that
+declares no integration, because that older version installed nothing and the
+launch hook writes only session-private input. A retained version whose
+descriptor or root cannot be read counts as incompatible.
 
 - A version is *held back* while a live, lost or resumable session or a host
   profile pin (the references that block `uninstall`) uses another version of
@@ -1614,7 +1753,7 @@ read counts as incompatible.
   line for a digest, judges every installed version while one exists and names
   the command in the refusal it causes.
 - `package.bind_profile` (the wire method behind `plugin profile migrate`)
-  refuses to pin a version whose integration differs from the selected version
+  refuses to pin a version whose integration is not compatible with the selected version
   of its package or from another referenced version (the pin being replaced does not count), with the same error, because the pin would be a retained
   reference next to an incompatible selected version.
 - A launch that resolved the previously selected version just before a select
