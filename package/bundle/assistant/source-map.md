@@ -39,6 +39,9 @@ Current CLI and command surface:
 - `crates/cli/src/commands/attach.rs`
 - `crates/cli/src/commands/health.rs`
 - `crates/cli/src/commands/session.rs`
+- `crates/cli/src/commands/session_recover.rs` — `session lost` and `session recover`:
+  the selectors, the preflight-driven plan, the sequential resume loop and the
+  exit status.
 - `crates/cli/src/commands/project.rs`
 - `crates/cli/src/commands/notifications.rs`
 - `crates/cli/src/commands/host_fanout.rs`
@@ -68,7 +71,7 @@ Current CLI and command surface:
 - `crates/cli/tests/prompt_link.rs`
 - `crates/cli/tests/standalone_discovery.rs`
 - `crates/cli/tests/session_process_api.rs`
-- `crates/cli/tests/session_wait_turn.rs` — `session wait` turn mode against a real daemon.
+- `crates/cli-daemon-tests/tests/session_wait_turn.rs` — `session wait` turn mode against a real daemon.
 
 Assistant launch and prompt rendering:
 
@@ -82,8 +85,8 @@ Assistant launch and prompt rendering:
 - `crates/assistant/tests/materialize_newer_daemon.rs`
 - `crates/assistant/tests/prompt_contract.rs` — the launched prompt carries every
   safety rule and navigation step of `system.md`.
-- `crates/prompt/src/lib.rs`
-- `crates/prompt/src/link.rs`
+- `crates/cli/src/prompt/mod.rs`
+- `crates/cli/src/prompt/link.rs`
 
 Knowledge bundle validation, indexing, and launch ids (the bundle itself ships in the
 assistant context package):
@@ -122,7 +125,6 @@ TypeScript SDK and test relay (the web control center is an external client in
   per-package `test/tsconfig.json` projects; tests stay out of the composite
   graph because their sibling-package imports resolve to `.ts` sources.
 - `docs/knowledge/guides/ts-sdk.md`
-- `docs/design/track-b-web-control-center-plan-2026-07-22.md`
 - `docs/phases/04-browser-control-center.md`
 
 Team relay status. The relay lives in its own repository,
@@ -145,7 +147,7 @@ Shipped host-local identity and governance:
 - `crates/protocol/src/governance.rs`
 - `crates/protocol/src/method.rs`
 - `crates/daemon/src/governance.rs`
-- `crates/daemon/src/host_state/`
+- `crates/host-state/src/` — `pohunek-host-state`: owner-private host-state persistence and record codecs.
 - `crates/daemon/src/doctor.rs`
 - `crates/daemon/src/api/handler/governance.rs` — strict null-only
   `host.governance.inspect` parameters, safe public projection, and the fixed
@@ -250,8 +252,8 @@ Release packaging and contributor verification:
   interpreter (`POHUNEK_PYTHON_BIN` or the `test_python.rs` candidates: Python
   >= 3.10 with `yaml` passing the runtime file policy; the printed uv fix
   mirrors the `hermes-test-python` composite action and reads its pins, and
-  unreadable pins fail only that row with `config-error`), optional `bacon`,
-  `hyperfine`, and on Linux `mold` (fail only with `--strict`); a `rustc-pin`
+  unreadable pins fail only that row with `config-error`), optional `bacon`
+  and on Linux `mold` (fail only with `--strict`); a `rustc-pin`
   row warns when the active `rustc` differs from `rust-toolchain.toml` (fails
   only with `--strict`); a rustup proxy whose pinned toolchain is not
   installed is reported as `toolchain-not-installed` on the `rustc` and
@@ -305,8 +307,6 @@ Release packaging and contributor verification:
   `--limit` applies per window and a filled window is flagged as possibly
   truncated; run logs are cached per run *and* attempt. The before/after report lives in
   `docs/design/test-performance-report.md`.
-- `scripts/tests/test_ci_timings.py` — regression checks for the timing
-  helper's parsing, medians, and markdown renderers.
 - `scripts/junit-flaky-summary` — lists flaky (failed, then passed on a
   retry) and persistently failed tests from nextest JUnit reports as a
   Markdown table in `$GITHUB_STEP_SUMMARY` (or stdout with `--stdout`); a
@@ -321,19 +321,6 @@ Release packaging and contributor verification:
 - `scripts/tests/test_junit_flaky_summary.py` — regression checks for that
   summary against real nextest JUnit captures in
   `scripts/tests/fixtures/nextest-junit/`.
-- `scripts/measure-dev-loop` — the local dev-loop baseline measurement
-  (issue #163): the `cold`, `warm`, and `incremental` time cases timed
-  with hyperfine or `time.monotonic` in a dedicated, marker-guarded
-  target dir, plus the `debug` tree's hardlink-deduplicated size. Every
-  measured subprocess runs with `CARGO_TARGET_DIR` pinned to that dir,
-  `RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WRAPPER` disabled, and all
-  `POHUNEK_*` variables removed; repository/machine metadata lands in
-  every `baseline.json`. Subcommands: `run` (`--dry-run` prints
-  commands without executing), `report`, and `compare`.
-- `scripts/tests/test_measure_dev_loop.py` — regression checks for the
-  local baseline helper's marker-file deletion safety, hardlink size
-  dedup, environment stripping, hyperfine JSON parsing, dry-run plans,
-  and the report/compare renderers; no test starts a real build.
 - `scripts/cargo-sweep-targets` — retention cleanup for per-branch isolated
   Cargo target dirs (`target/<name>`): canonicalizes and sentinel-verifies the
   target root, deletes only entries with Cargo target shape whose newest nested
@@ -374,17 +361,6 @@ Release packaging and contributor verification:
   locks or probe, and prints a line starting `not seeded (stale seed`;
   `--force-seed` seeds regardless and cannot be combined with `--no-seed`,
   and a staleness signal that cannot be read keeps the seed.
-- `scripts/tests/test_worktree_new.py` — regression checks for its slug and
-  argument validation, fail-closed reflink probe, Cargo and repository lock
-  contention (including two concurrent runs for one slug), layout checks,
-  symlinked seed sources (including nested ones), the private probe
-  directory, rollback of partial `git worktree add` failures, races with
-  plain `git` creating the same worktree or branch, moving the temporary
-  branch, recreating the final branch during rollback, or taking the final
-  name before the rename, a failed worktree removal keeping its branch,
-  NUL-separated worktree listings with newline paths, the temporary-path
-  lifecycle, `--no-seed`, and the stale-seed skip with `--force-seed`, with an
-  injected executor.
 - `.github/workflows/ci.yml`
 - `.github/workflows/release.yml`
 - `sdk/ts/scripts/pack-release.ts` — deterministic per-package npm-pack tarballs
@@ -526,7 +502,8 @@ Daemon, sessions, integrations, and project state:
   skip of a worker child (`POHUNEK_WORKER_ID`) of the session without a
   worker-instance marker.
 - `crates/service-config/src/lib.rs` — `service.toml` schema, trust, and
-  validation.
+  validation, and `STORE_SCHEMA_VERSION`, the `metadata.jsonl` schema the
+  installing CLI judges without linking the daemon.
 - `crates/service-config/src/preflight.rs` — the upgrade preflight report
   (`PreflightReport`, verdicts, store state) and its reason-code constants,
   shared by `pohunek service` and `pohunekd upgrade-preflight`.
@@ -534,17 +511,18 @@ Daemon, sessions, integrations, and project state:
   allowlist, and the service-manager denylist.
 - `crates/worker-protocol/src/hook_schema.rs` — the closed registry of hook
   schemas that worker and daemon validation read.
-- `crates/paths/fixtures/runtime-paths.json`
-- `crates/daemon/src/host_state/`
-- `crates/daemon/src/store/mod.rs`
-- `crates/daemon/src/store/schema.rs` — `STORE_SCHEMA_VERSION`, the `MIGRATIONS`
-  table, the `.pre-schema-<old>` backup, and `StoreSchemaError`.
-- `crates/daemon/src/store/dry_run.rs` — read-only in-memory run of the startup
+- `crates/platform/fixtures/runtime-paths.json`
+- `crates/host-state/src/` — `pohunek-host-state`: owner-private host-state persistence and record codecs.
+- `crates/daemon-store/src/lib.rs`
+- `crates/daemon-store/src/schema.rs` — the `MIGRATIONS` table, the
+  `.pre-schema-<old>` backup, and `StoreSchemaError` (the schema version itself
+  is `pohunek-service-config`'s).
+- `crates/daemon-store/src/dry_run.rs` — read-only in-memory run of the startup
   migration used by the upgrade preflight.
-- `crates/daemon/src/store/shape_guard.rs` — persisted-shape guard test (keys and
+- `crates/daemon-store/src/shape_guard.rs` — persisted-shape guard test (keys and
   enum values) and its `fixtures/shape/schema-<N>.txt` snapshots.
-- `crates/daemon/src/host_state/records/shape_guard.rs` — governance and identity
-  record guard and its `host_state/fixtures/*-<N>.txt` snapshots.
+- `crates/host-state/src/records/shape_guard.rs` — governance and identity
+  record guard and its `crates/host-state/src/fixtures/` snapshots `governance-2.txt` and `identity-2.txt`.
 - `crates/package/src/registry/shape_guard.rs` — `registry.json` guard (keys and
   `PackageSource` values) and its `registry/fixtures/registry-<N>.txt` snapshots,
   tied to `REGISTRY_SCHEMA`.
@@ -554,7 +532,7 @@ Daemon, sessions, integrations, and project state:
 - `crates/protocol/src/version.rs`
 - `crates/worker-protocol/src/version.rs`
 - `scripts/release` — compatibility-constant check against the previous tag.
-- `crates/daemon/src/store/legacy_binding.rs`
+- `crates/daemon-store/src/legacy_binding.rs`
 - `crates/session-worker/src/journal.rs`
 - `crates/cli/src/hermes_integration/lifecycle.rs`
 - `sdk/ts/sdk/test/runtime-path-contract.test.ts`
@@ -572,6 +550,11 @@ Daemon, sessions, integrations, and project state:
   rule behind `session_right_denied`.
 - `crates/daemon/src/session/adopt.rs` — `session.adopt`: the owner-only parent
   change and the cascade registration that refuses it inside a `remove_tree`.
+- `crates/daemon/src/session/loss_group.rs` — the loss group a lost runtime
+  joins: the startup pass, the live window and the first-classification stamp.
+- `crates/daemon/src/session/recovery_preflight.rs` — the pre-launch checks of a
+  native recovery, shared by `session.resume` and `session.loss_groups`
+  (`preflight`); it writes and launches nothing.
 - `crates/daemon/src/agent/profile/rights.rs` — the profile `[rights]` table
   (`owner_equivalent`, `spawn_profiles`).
 - `crates/daemon/src/session/turn_wait.rs` — `session.wait_turn`: edge-triggered
@@ -628,7 +611,7 @@ Daemon, sessions, integrations, and project state:
   that turn them off, the `--no-textconv` of its session diff, the
   `GIT_CONFIG_COUNT` pairs of the agent and the host hook scripts with their
   own configured-hook listing, `git_hooks_env_conflict`).
-- `crates/daemon/src/store/mod.rs`
+- `crates/daemon-store/src/lib.rs`
 - `crates/daemon/src/capabilities.rs`
 - `crates/daemon/src/capabilities/dispatch.rs`
 - `crates/daemon/src/integration/mod.rs`
@@ -654,8 +637,8 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/notifications/projector.rs`
 - `crates/daemon/src/paths.rs`
 - `crates/daemon/src/logging.rs`
-- `crates/logging/src/config.rs`
-- `crates/logging/src/lib.rs`
+- `crates/platform/src/logging/config.rs`
+- `crates/platform/src/logging/mod.rs`
 
 Agent runtime and profile resolution:
 
@@ -663,8 +646,9 @@ Agent runtime and profile resolution:
 - `crates/worker-protocol/`
 - `crates/daemon/src/agent/mod.rs`
 - `crates/daemon/src/agent/launch_env.rs` — the redacting launch environment carrier.
-- `crates/daemon/src/agent/native_launch.rs`
-- `crates/daemon/src/agent/native_reference.rs`
+- `crates/native-session/src/native_launch.rs`
+- `crates/native-session/src/native_reference.rs`
+- `crates/native-session/src/session_ref.rs` — the validated native session reference (`SessionRef`/`SessionRefKind`).
 - `crates/daemon/src/agent/profile.rs`
 - `crates/daemon/src/agent/credential.rs` — the daemon's path to the credential-literal detector of `crates/package/src/credential.rs`.
 - `crates/daemon/src/agent/profile/compose.rs` — composes the text of a new profile.
@@ -700,7 +684,7 @@ Runtime package archive format:
 - `crates/package/src/layout.rs` — package root names, modes and bounds.
 - `crates/daemon/src/agent/host/package.rs` — package-backed runtime loading and pin resolution.
 - `crates/daemon/src/agent/host/handle.rs` — runtime host snapshot, reload and launch verification.
-- `crates/package/src/version_probe.rs` — the `semver-v1` and `semver-line-v1` data-driven version probe policy (probe argv, `[min, below)` release range, the `line` output template and the out-of-range or unparseable refusal), shared by the daemon launch gate and the CLI Hermes integration gate.
+- `crates/package/src/version_probe.rs` — the `semver-v1`, `semver-line-v1`, `semver-revision-line-v1` and `semver-prerelease-line-v1` data-driven version probe policy (probe argv, `[min, below)` release range, the `line` output template with its release, revision and pre-release tokens, and the out-of-range or unparseable refusal), shared by the daemon launch gate and the CLI Hermes integration gate.
 - `crates/daemon/src/packages/retention.rs` — retention-checked uninstall; `crates/daemon/src/session/package_pins.rs` — the digests live sessions pin and the adopted-session refresh after a reload.
 - `crates/package/src/hash.rs` — SHA-256 helpers.
 - `crates/package/src/directory.rs` — directory-to-archive builder behind `plugin link` and `cargo xtask package build`.
@@ -713,7 +697,7 @@ Runtime package archive format:
 - `crates/daemon/src/agent/host/transcripts.rs` — the `[transcripts]` descriptor declaration: transcript tree below the config home or a root of its own (`root_env`/`root_home`), the walk depth and the compiled parser id.
 - `crates/daemon/src/external/muse.rs` — the `muse-session-v1` parser: dated session logs, framed or bare records.
 - `crates/daemon/src/external/cline.rs` — the `cline-session-v1` parser: `<id>/<id>.json` session manifests within the 64 KiB bound.
-- `crates/daemon/src/agent/native_reference/dir_name.rs` — the descriptor-only `dir_name` existence declaration of a hook runtime (not part of the persisted `ExistenceSpec`).
+- `crates/native-session/src/native_reference/dir_name.rs` — the descriptor-only `dir_name` existence declaration of a hook runtime (not part of the persisted `ExistenceSpec`).
 - `crates/daemon/src/agent/host/features.rs` — the append-only runtime feature table, the descriptor `requires` check and the feature-gated key rules.
 - `crates/daemon/src/api/handler/package.rs` — `package.*` handlers and the local-only gate.
 - `crates/daemon/src/agent/profile.rs` — profile `package`/`digest` pins and `pinned_digests`.
@@ -737,13 +721,14 @@ Runtime package archive format:
 - `compat/pi/compatibility-lock.json` — pinned Pi release, supported range and Node requirement.
 - `compat/pi/screens/` — screens captured from a real Pi that the manifest test classifies; `overlays/` holds the dialog, login and selector screens.
 - `scripts/pi-detect-regex` — generates the Pi frame, dialog and overlay regexes and checks their line classes.
-- `crates/cli/tests/pi_package.rs` — pure package tests and the opt-in real-Pi tests.
-- `runtime-packages/codex/runtime.toml` — Codex runtime descriptor (hook native reference, `semver-line-v1` version probe).
+- `crates/cli-daemon-tests/tests/pi_package.rs` — pure package tests and the opt-in real-Pi tests.
+- `runtime-packages/codex/runtime.toml` — Codex runtime descriptor (hook native reference, `semver-prerelease-line-v1` version probe).
 - `runtime-packages/codex/detect.toml` — Codex detection manifest, equal to the v0.34.2 built-in one; the daemon compiles no Codex in, so this package is the only source of `codex`.
 - `compat/codex/compatibility-lock.json` — pinned Codex release and supported range.
 - `compat/codex/screens/` — screens and terminal titles captured from a real Codex that the manifest test classifies.
 - `compat/codex/builtin-v0.34/` — golden copies of the built-in Codex descriptor and detection manifest of release 0.34.2.
-- `crates/cli/tests/codex_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens), catalog-installed package launch and version-probe tests, the clean-host scenarios (bare `codex`, its integration and an unpinned `base = "codex"` profile refused with the install hint until the package is installed), and the opt-in real-Codex tests.
+- `crates/cli-daemon-tests/tests/codex_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens), catalog-installed package launch tests, the clean-host scenarios (bare `codex`, its integration and an unpinned `base = "codex"` profile refused with the install hint until the package is installed), and the opt-in real-Codex tests.
+- `crates/cli-daemon-tests/tests/codex_version_probe.rs` — the supported range against the compatibility lock and what the version probe reads from a Codex banner.
 - `crates/cli/tests/support/responses_stub.rs` — loopback Responses-API stub used instead of a model provider.
 - `runtime-packages/claude/runtime.toml` — Claude Code runtime descriptor (hook native reference, resume argv, `semver-line-v1` version probe).
 - `runtime-packages/claude/bin/claude-accounts` — the Claude account tool (`add`, `list`, `check-logs`, `version`), run by `pohunek plugin run pohunek.runtime.claude accounts`.
@@ -753,18 +738,18 @@ Runtime package archive format:
 - `compat/claude/compatibility-lock.json` — pinned Claude Code release, native binary SHA-256 and supported range.
 - `compat/claude/screens/` — screens and terminal titles captured from a real Claude Code that the manifest test classifies.
 - `compat/claude/builtin-v0.34/` — golden copies of the built-in Claude descriptor and detection manifest of release 0.34.2.
-- `crates/cli/tests/claude_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens up to the enumerated #613 rule changes), catalog-installed package launch and version-probe tests, the clean-host scenarios (bare `claude`, its integration and an unpinned `base = "claude"` profile refused with the install hint until the package is installed; Claude hooks removable without the package), the reporter-script golden check, the opt-in real-Claude tests and the screen capture.
-- `crates/cli/tests/support/messages_stub.rs` — loopback Messages-API stub used instead of a model provider.
+- `crates/cli-daemon-tests/tests/claude_package.rs` — pure package tests (descriptor and manifest parity with the v0.34.2 built-in goldens up to the enumerated #613 rule changes), catalog-installed package launch and version-probe tests, the clean-host scenarios (bare `claude`, its integration and an unpinned `base = "claude"` profile refused with the install hint until the package is installed; Claude hooks removable without the package), the reporter-script golden check, the opt-in real-Claude tests and the screen capture.
+- `crates/cli-daemon-tests/tests/support/messages_stub.rs` — loopback Messages-API stub used instead of a model provider.
 - `runtime-packages/hermes/runtime.toml` — Hermes runtime descriptor (the v0.34.2 built-in Hermes descriptor with a `semver-line-v1` version probe and the package's own detection manifest).
 - `runtime-packages/hermes/detect.toml` — Hermes detection manifest, equal to the v0.34.2 built-in one; the daemon compiles no Hermes in, so this package is the only source of `hermes`.
 - `compat/hermes/builtin-v0.34/` — golden copies of the built-in Hermes descriptor and detection manifest of release 0.34.2.
 - `runtime-packages/hermes/operator.toml` — closed sidecar of the Hermes operator plugin payload in `runtime-packages/hermes/operator/`.
-- `crates/cli/tests/hermes_package.rs` — catalog-installed Hermes package tests (descriptor and manifest parity with the v0.34.2 built-in goldens, the version probe, the clean-host scenario (bare `hermes` refused with the install hint and the assistant without a capable agent until the package is installed), operator installs from the selected package, the package-backed operator lifecycle, the source errors including a missing package, and installs with an `embedded` marker) and the opt-in real-Hermes session test.
+- `crates/cli-daemon-tests/tests/hermes_package.rs` — catalog-installed Hermes package tests (descriptor and manifest parity with the v0.34.2 built-in goldens, the version probe, the clean-host scenario (bare `hermes` refused with the install hint and the assistant without a capable agent until the package is installed), operator installs from the selected package, the package-backed operator lifecycle, the source errors including a missing package, and installs with an `embedded` marker) and the opt-in real-Hermes session test.
 - `crates/cli/tests/support/process_guard.rs` — process cleanup shared by the real-agent package tests.
-- `crates/cli/tests/support/plugin_harness.rs` — real-daemon harness shared by the package tests.
+- `crates/cli-daemon-tests/tests/support/plugin_harness.rs` — real-daemon harness shared by the package tests.
 - `crates/test-support/src/catalog.rs` — throwaway signing key, trust anchor and signed catalog helpers (feature `catalog`) shared by the catalog install tests of the CLI and the daemon.
 - `crates/daemon/tests/support/official_runtimes.rs` — installs the official Codex and Claude packages through a throwaway catalog for the daemon integration tests, and the `--version` answer their fake agents give.
-- `crates/cli/tests/support/model_stub.rs` — loopback chat-completions stub used instead of a model provider.
+- `crates/cli-daemon-tests/tests/support/model_stub.rs` — loopback chat-completions stub used instead of a model provider.
 - `crates/package/src/registry.rs` — owner-private registry record, transactions, retention and uninstall.
 - `crates/package/tests/archive.rs`
 - `crates/package/tests/install.rs`
@@ -819,7 +804,7 @@ Signed runtime catalog:
 - `scripts/release-workflow/` — the helper scripts the release workflows call.
 - `crates/xtask/src/upstream_stage.rs` — `cargo xtask compat stage-upstream|verify-stage`: npm or provisioner staging of the pinned upstream runtimes, selected by the lock's `upstream.kind`, and the stage verifier.
 - `compat/pi/npm/package-lock.json` — the pinned npm dependency tree of the Pi upstream (with the codex and claude counterparts under `compat/`).
-- `crates/cli/tests/release_consumer.rs` — out-of-process consumer suite on the exact release binaries (inputs, layout, report); the per-runtime drivers (pi, codex, claude, hermes) are in `crates/cli/tests/support/release_drivers.rs`.
+- `crates/cli-daemon-tests/tests/release_consumer.rs` — out-of-process consumer suite on the exact release binaries (inputs, layout, report); the per-runtime drivers (pi, codex, claude, hermes) are in `crates/cli-daemon-tests/tests/support/release_drivers.rs`.
 - `crates/xtask/src/attestation.rs` — `cargo xtask compat attest|verify|matrix-check`, the binary-set digest and the compatibility attestation.
 - `compat/matrix.json` — the required runtime x target rows and the suite version of the release compatibility matrix.
 
@@ -832,7 +817,7 @@ Hermes compatibility evidence:
 - `crates/xtask/src/hermes_mock.rs`
 - `crates/xtask/src/eval.rs`
 - `crates/xtask/src/hermes_skill.rs`
-- `crates/cli/tests/support/hermes_provider.rs` — the loopback Hermes model provider and private Hermes home of the Hermes package tests and the release consumer's Hermes driver.
+- `crates/cli-daemon-tests/tests/support/hermes_provider.rs` — the loopback Hermes model provider and private Hermes home of the Hermes package tests and the release consumer's Hermes driver.
 
 Bundled agent skill:
 
@@ -863,7 +848,6 @@ Hermes operator plugin and managed lifecycle:
 - `crates/cli/src/hermes_integration/assets/tests/test_plugin_runtime.py`
 - `docs/knowledge/guides/hermes-operator.md`
 - `docs/design/hermes-agent-integration.md`
-- `docs/design/hermes-agent-integration-plan.md`
 - `docs/public-api.md`
 
 Protocol contracts and transport:
@@ -871,9 +855,12 @@ Protocol contracts and transport:
 - `crates/client/src/discovery.rs`
 
 - `crates/client/src/lib.rs`
+- `crates/client/src/recover.rs` — `Client::recover_sessions`, the sequential
+  `session.resume` loop and its `recovered`, `refused`, `skipped` and
+  `outcome_unknown` member outcomes.
 - `crates/client/src/local_socket.rs` — `local_socket_path()` and its typed
   `LocalSocketUnresolvable`, `LocalSocketPathInvalid` and `LocalSocketUnsafe`
-  errors, resolved and verified through `crates/paths/src/lib.rs`.
+  errors, resolved and verified through `crates/platform/src/paths/mod.rs`.
 - `crates/protocol/src/subscription.rs` — `SubscribeParams`, the
   `subscription_lagged` and `heartbeat` event payloads and the
   `subscribe_heartbeat` capability.
@@ -893,7 +880,7 @@ Protocol contracts and transport:
 - `crates/client/src/transport.rs`
 - `crates/client/src/error.rs`
 - `sdk/ts/sdk/src/compat.ts`
-- `crates/paths/src/lib.rs`
+- `crates/platform/src/paths/mod.rs`
 - `crates/protocol/src/assistant.rs`
 - `crates/protocol/src/compat/mod.rs`
 - `crates/protocol/src/envelope.rs`
@@ -907,6 +894,8 @@ Protocol contracts and transport:
 - `crates/protocol/src/runtime_id.rs`
 - `crates/protocol/src/session.rs`
 - `crates/protocol/src/project.rs`
+- `crates/protocol/src/recovery.rs` — `session.loss_groups` params and result,
+  `LossGroup`, `RecoveryCandidate`, `RecoveryOutcome` and `RecoveryRelaunch`.
 - `crates/protocol/src/capabilities.rs`
 - `crates/protocol/src/integration.rs`
 - `crates/protocol/src/error.rs`
@@ -953,7 +942,6 @@ Design inputs:
 - `docs/design/delegated-task-runs-rfc.md`
 - `docs/design/ask-channel-rfc.md`
 - `docs/design/universal-assistant.md`
-- `docs/design/universal-assistant-plan.md`
 - `docs/design/durable-session-workers-rfc.md`
 - `docs/runbooks/durable-session-workers.md`
 - `docs/public-api.md`

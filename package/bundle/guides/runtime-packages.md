@@ -118,7 +118,7 @@ The features this core implements:
 | `placement-v1` | 0.40.0 | `[placement]` |
 | `checkout-trust-args-v1` | 0.40.0 | `[runtime] trusted_checkout_args`, `trusted_checkout_paths` |
 | `integration-cline-hook-v1` | 0.40.0 | `integration.handler = "cline-hook-v1"` |
-| `program-status-gate-v1` | 0.41.0 | detection manifest `[program_status] authority_from` and rule `below_authority` (no descriptor key; the package lists it so an older core refuses it) |
+| `program-status-gate-v1` | 0.41.0 | detection manifest `[program_status] authority_from` and a rule with `below_authority = true` (no descriptor key; the package lists it so an older core refuses it) |
 | `program-status-staleness-v1` | 0.43.0 | detection manifest `[program_status] stale_after_ms` (no descriptor key; the package lists it so an older core refuses it) |
 | `package-context-v1` | 0.41.0 | `[context]` |
 | `version-probe-open-range-v1` | 0.42.0 | `version_probe` with `min` and no `below` |
@@ -134,11 +134,123 @@ The features this core implements:
 | `placement-owned-helper-v1` | 0.46.0 | `[placement] owned_helpers` |
 | `assigned-reference-prefix-v1` | 0.46.0 | `[native_reference] assigned_prefix` |
 | `version-probe-prerelease-v1` | 0.46.0 | `version_probe.parser = "semver-prerelease-line-v1"` |
+| `detect-skip-state-v1` | 0.47.0 | detection manifest rule key `skip_state_update` (no descriptor key; enforced against the manifest the descriptor names) |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a
 snapshot file that a test compares. Which core version first has a feature is
 not part of the refusal, because an older core cannot know it.
+
+The descriptor key set is snapshot-guarded the same way. A daemon test
+(`host::descriptor_keys`, test-only) drives every descriptor and
+detection-manifest `Raw*` type through a recording deserializer and
+compares the derived key paths, value shapes, enum variants and
+requiredness with `crates/daemon/src/agent/host/fixtures/descriptor-keys.txt`.
+Three descriptor paths accept validated strings rather than serde enums,
+so no drive can see their domains: `integration.handler` (the handlers
+the compiled hook schemas drive), `transcripts.parser` (every compiled
+`TranscriptParser`) and `runtime.version_probe.parser` (the four compiled
+semver parsers). The guard feeds one `variant:<id>` identity per
+compiled id into the derived set, so a new id without a `Value` gate and
+its row, or a removed id, is red under the same C1/C2/C5 rules as a serde
+enum variant. Only the six ungated ids that predate the guard
+(`BASELINE_VARIANT_IDS` in `descriptor_keys.rs`: `hermes-hook-v1`,
+`codex-hook-v1`, `claude-hook-v1`, `jsonl-head-v1`, `semver-v1` and
+`semver-line-v1`) may name `baseline` after the landing marker; a new
+compiled id needs a `Value` gate and a feature row.
+Requiredness is decided inside the recorder by withhold drives, not by
+fixture files, and the manifest gate recursion is cut by struct name.
+The snapshot is append-only like the feature table: an identity exists
+once, no row is removed, a status relaxation appends a justified flip
+row, and an optional key made required at the serde level is always
+red, because `FEATURE_REQUIRED_KEYS` never changes a key's serde status.
+A brand-new required key needs a newly gated optional parent table: the
+parent row must be the first row at its path (any earlier row — a landing
+row re-stated after the block, a new shape identity on a landing path,
+or an earlier post-landing row — means the table already exists), an
+array of tables counts as the parent of its item keys, and the parent
+table must be appended in the same change (decided against the merge
+base, below), so a table an earlier change appended cannot pose as the
+new parent. The three snapshots (`features.txt`, `floor-rules.txt`,
+`descriptor-keys.txt`) are also append-only against the merge base:
+`cargo xtask snapshot-append-only` in the `docs` CI job requires the
+body of each file — the raw lines from the first data line to the last
+non-empty line — to be exactly the merge-base body, so editing a
+row together with its source, moving a landing row, or inserting above
+one fails even though the in-tree guards compare the edited tree. The
+same check decides C6 against the merge base: every appended required
+row needs an optional ancestor row appended in the same change, of the
+same kind and origin, at a path the merge base holds no row for. The same check also judges the `since` of every `features.txt` row a
+change appends (#2851): it must be strictly greater than the highest
+released `v*` tag — every `v<semver>` tag in the local repository counts,
+including a maintenance tag that is not on `main`, because `since` is
+floor data the plugin index derives admission floors from. With no `v*`
+tag present the check refuses the invocation rather than passing open;
+the CI step that runs it fetches tags explicitly. The
+guard is a compile-time/test-time schema snapshot in the style of the
+feature table; it never refuses a published descriptor at load.
+
+### Choosing the core floor of an index entry
+
+An index entry's `core` range runs from its lower bound to the next
+major, never to the next minor, and carries no "last proved core" cap
+beyond that (see
+[Plugin repositories](plugin-repositories.md#compatibility-declaration));
+its lower bound is the oldest core the package is proved to load and run
+on, so a published package stays installable on later core releases of
+the same major until a plugin release is required by an API, schema or
+protocol change.
+Choose that floor as the highest of three facts, never from the core the
+package happened to be built with:
+
+- the `since` version of every runtime feature in the descriptor's
+  `requires` (the table above) and of every feature its detection manifest
+  needs;
+- the first core whose supported `runtime_api` generation accepts the
+  descriptor's `runtime_api`;
+- the first core whose descriptor schema parses this descriptor: a key or
+  table the descriptor omits may be required by an older core's schema
+  (the `[fork]` table is required by cores 0.40.x and optional from
+  0.41.0). A floor below that core admits an entry whose descriptor the
+  host faults as `descriptor_invalid`.
+
+`built_with` in an entry's `[source]` table names the core tag the archive
+was rebuilt and attested with at admission; for a runtime entry it records
+provenance, not support, and copying it as the floor excludes older cores
+that load the package fine, so those hosts silently resolve the older
+entry. Name the floor from the three facts above and keep `built_with`
+only as the admission rebuild tag. A context entry is the exception: it
+has no descriptor whose facts could set a floor, and its bundle is
+markdown content written for one core minor, so its `built_with` states
+which core the content describes (below).
+
+Admission proves the floor from the archive: the `core-floor` stage of
+`index check-entry` (in `crates/xtask/src/plugin_index/admit.rs`) verifies
+the archive against the entry's digest, reads the descriptor and its
+detection manifest as raw TOML, and computes the floor as the highest of
+the first index core, the `since` of every feature in `requires`, the
+first core accepting the descriptor's `runtime_api`, and every row of
+`crates/daemon/src/agent/host/fixtures/floor-rules.txt` whose condition the
+descriptor or manifest meets. An entry whose range admits a core below
+that computed floor is refused with `predicate=core-floor`; a floor above
+the computed one passes and prints both bounds, so the gap is visible
+instead of silent. The check is the necessary conditions recorded as data,
+not the floor core's loader: semantic validation changes between cores
+(template bounds, value ranges, cross-field rules) are not emulated, and
+the pinned core's prove step stays the only real loader that runs.
+
+A context entry has no runtime descriptor and its archive is not opened by
+the stage. Its content floor is the higher of the first core that reads
+schema 2 (0.42.0) and the minor of its `[source] built_with`: the signed
+`core` range is `>=M.m.0, <(M+1).0.0` for `built_with = vM.m.p`, so the
+range states which core the bundle's content describes and reaches to
+the next major and no further. The stage refuses, under the same
+`core-floor` predicate, a context entry whose package version's
+major.minor differs from `built_with`'s and a range that admits
+`(M+1).0.0`. Selection is unchanged (the highest admitted entry a host
+supports), so every host gets the bundle built for its core minor or the
+nearest older one, and a host older than every build gets none. The
+`built_with` of a runtime entry still sets nothing.
 
 ### Compatibility report
 
@@ -1332,6 +1444,12 @@ dir = "bundle"   # package-relative directory that holds the files
   `assistant_package_missing` while no package is installed, selected and
   enabled; its recovery names the step that fits the cause (install, select,
   enable, or reinstall after a modified root).
+- The index entry's signed `core` range carries the content statement: for
+  `built_with = vM.m.p` it is `>=M.m.0, <(M+1).0.0`, and the package
+  version's major.minor equals `M.m`, so a client that sees only the
+  installed version knows which core minor the bundle describes. Admission
+  refuses a context entry that breaks either half (`predicate=core-floor`;
+  see [Choosing the core floor of an index entry](#choosing-the-core-floor-of-an-index-entry)).
 
 ## Declaring a version probe
 
@@ -1349,6 +1467,9 @@ profile over it is unavailable. Pick the parser by what
   `line = "{version} (Claude Code)"` for `2.1.309 (Claude Code)`,
   `line = "Hermes Agent v{version} {annotation}"` for
   `Hermes Agent v0.20.0 (2026.8.3)`.
+- `semver-prerelease-line-v1` with a `line` template when the release carries a
+  semver pre-release, such as a build channel (`codex-cli 0.171.0-alpha.13.2`);
+  `min` and `below` stay releases.
 
 The template is literal text, not a regular expression, and an invalid or
 over-broad one (no literal next to `{version}`, an unknown placeholder, a
@@ -1396,6 +1517,17 @@ probe; without the entry the omission is refused on this core too. `below`
 without `min` is not a policy. Prefer a closed range unless the owner of the
 package accepted that drift is caught by periodic capture of the agent, not by
 the daemon.
+
+A closed range runs to the next major release of `min`, never to the next
+minor: `below` is the major version after `min` (`[0.164.0, 1.0.0)`,
+`[2.1.309, 3.0.0)`). Every future minor and patch of the same major is inside
+the range, because hosts update the agent CLI independently of Pohunek and a
+minor bump must not strand a working host. A missing `below` is not allowed
+for an official package: the open range above admits a new major too, and a
+new major is the one change a package must review before it admits it, so
+declare `below` and widen it deliberately in a package release. State the
+rule next to the range when a document or comment describes it; a comment
+that names the next minor as the bound is wrong.
 
 ### Version probe environment and deadline
 
@@ -1587,7 +1719,13 @@ stale_after_ms = 30000   # optional 1..=3600000, milliseconds
 or above it, as probed by the launch's `version_probe`; below it, or with the
 release unknown, the worker answers no probe, records are ignored and the
 screen decides. Without the key the records are authoritative for every
-release.
+release. The feature `program-status-gate-v1` owns the key and a rule's
+`below_authority = true`: a package whose detection manifest declares
+`authority_from`, or has a rule with `below_authority = true`, without
+listing the feature in `requires` is refused with
+`runtime_feature_unsupported` naming `detect_manifest` (the same refusal an
+older core gives a package that lists the feature). An explicit
+`below_authority = false` is the same as absent and needs no feature.
 
 `stale_after_ms` bounds how long a held record may disagree with the screen
 before the screen decides: a `blocked` record over an idle or working screen
@@ -1601,7 +1739,8 @@ program text never travels in them. Only the manifests that need it
 declare the key; the feature `program-status-staleness-v1` owns it, so a
 package that declares it must require the feature.
 
-A rule may set `below_authority = true` (only with `authority_from`): it serves
+A rule may set `below_authority = true` (only with `authority_from`, and only
+in a package that lists `program-status-gate-v1`): it serves
 releases below the gate and is skipped for activity while the gate is open and a record is held, so
 the record decides working and idle there; with no record held the rule applies as without the gate. Dialog and blocked rules never set
 it. Input readiness still evaluates the rule, so a prompt box that releases the
@@ -1622,6 +1761,21 @@ record held it is skipped, so the screen reads as it would without the rule
 so a package that ranks such a rule above a blocker also lists a 0.39.0 feature
 in `requires`, as the official Codex package does). The table and the flag are rejected when malformed, and a rule
 flag without the table is an error.
+
+A rule may set `skip_state_update = true` (since 0.47.0, feature
+`detect-skip-state-v1`, which a package that uses the key must list in
+`requires`) to mark a viewer overlay such as a transcript pager. It is chosen by
+priority like any rule and hides the lower-priority rules while it wins, but the
+detector then keeps the previous state: streaming output behind the viewer
+publishes no `working` from the byte fallback, a pending candidate survives
+unconfirmed and unreset, the evidence age is not refreshed, the staleness clock
+does not run, and the winner is no idle evidence for `manifest_idle` readiness.
+A held record still publishes its own state. `state` stays required; it names
+what the overlay shows, for diagnostics. The key cannot be combined with
+`visible_blocker` or `overrides_program_status` (a rule cannot both withhold and
+assert state), and an explicit `false` is the same as absent. "Authoritative
+visible working or idle" over a held record is `overrides_program_status` with
+the two-rule pattern (one plain rule, one copy with the flag), not a new key.
 
 A blocked rule that sets `visible_blocker = true` names a dialog the user must
 answer, drawn on the screen. It outranks a held record, and it holds `blocked`

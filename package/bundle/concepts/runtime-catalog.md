@@ -554,7 +554,26 @@ Doctor verifies the stored copy: `current`, `stale`, `package_index_expired`,
 `package_index_invalid`, `package_index_state_unreadable`, `not_refreshed` (an index-origin
 package and no stored copy), `package_revoked` (index-provenance delisting only: fail for the selected
 version of an id, warn for an unselected one a profile pin or session still references, silent for
-an unreferenced one; catalog-provenance bundled runtimes are never checked here), or
+an unreferenced one; when the selected version is revoked and the verified index admits only
+lower versions for this host's core and platform, the fail detail names
+`pohunek plugin install <id>@<highest admitted> --yes` followed by
+`pohunek plugin select <id> --version <highest admitted>` (by digest when that admitted
+digest is already installed) instead of `pohunek plugin update`,
+which refuses a downgrade; when the admitted version is installed under an older digest
+the index no longer admits (it republished that version), either branch names
+`pohunek plugin uninstall <id> --digest <older digest> --yes` first, because the install
+is refused while that digest stays installed; when it admits a higher version, the detail names
+`pohunek plugin install <id> --yes` followed by `pohunek plugin select <id> --version <highest
+admitted>` (when that admitted digest is already installed, the select names the digest,
+because selecting by version is refused as ambiguous whenever another digest of the same
+version is installed; an equal admitted version under another digest names
+`pohunek plugin uninstall <id> --digest <delisted digest> --yes` first, because the registry
+refuses a second digest of an installed id and version; a detail naming uninstalling a
+delisted digest a session or profile still references adds that the profile pin or the
+session using it must be removed first); when it admits no version for this
+host, the detail names uninstalling the delisted version by version, or selecting another
+installed admitted version by its digest; catalog-provenance bundled runtimes are never
+checked here), or
 `runtime_id_reserved_by_official` (local-provenance holder of a reserved id).
 
 **Install-time authorization.** `VerifiedIndex::authorize` takes the entry
@@ -596,8 +615,12 @@ built_with = "v0.40.0" # release tag of the workflow that built it, never a sha
 
 The seven fields before `[source]` are the signed entry. A context entry sets
 `kind = "context"`, omits `runtime_id` and uses a package id of the form
-`pohunek.context.<name>` with `core = ">=0.42.0"` or higher (admission refuses a
-context entry whose range admits a core below the first one that reads schema 2);
+`pohunek.context.<name>` with `core = ">=M.m.0, <(M+1).0.0"` for
+`built_with = "vM.m.p"` (the content floor to the next major; admission
+refuses a context entry whose range admits a core below the higher of the
+first core that reads schema 2 and the `built_with` minor, whose package
+version's major.minor differs from `built_with`'s, or which admits the next
+major after `built_with`);
 `kind = "runtime"` is the default. `index build --schema-version 1` (the
 default) leaves the context entries of the tree out, because schema 1 cannot
 list them, and `--schema-version 2` writes the `kind` of every entry. `[source]` is

@@ -256,7 +256,7 @@ attaches to the managed daemon and draws it, which is
 `startup-dialogs/settings-80.json` and `settings-160.json`. So the
 `startup_incompatible_settings_prompt` rule stays: a Codex started without the
 flag, such as one launched by a core release before 0.46.0 or started outside
-pohunek, still shows that dialog. `crates/cli/tests/codex_package.rs`
+pohunek, still shows that dialog. `crates/cli-daemon-tests/tests/codex_package.rs`
 classifies every one of these captures, of both releases, through the package
 manifest. After a turn Codex 0.164.0 shows no selection popup with the hermetic
 configuration, and the next input reaches the composer.
@@ -544,7 +544,7 @@ absence of egress).
 
 ## How the package is kept honest
 
-- `crates/cli/tests/codex_package.rs` always runs: it builds the directory
+- `crates/cli-daemon-tests/tests/codex_package.rs` always runs: it builds the directory
   twice and requires identical bytes, parses it with the daemon's install
   parser, compares every descriptor fact and the manifest with the v0.34.2
   built-in Codex goldens in `compat/codex/builtin-v0.34/` (as parsed
@@ -561,10 +561,13 @@ absence of egress).
   those bytes through a real PTY, require refusal/rollback with zero task
   bytes while held (with and without a stale title), then explicitly dismiss
   the dialog and require exactly one delivery after fresh idle evidence.
-  It requires the
-  supported range to equal `compat/codex/compatibility-lock.json`, reads the
-  version banner, runs the title, screen and process rules, and asserts the
+  It runs the title, screen and process rules, and asserts the
   `--sha256` install refusal above.
+- `crates/cli-daemon-tests/tests/codex_version_probe.rs` always runs next to
+  it: it requires the supported range to equal
+  `compat/codex/compatibility-lock.json` and reads the version banner, and
+  nothing else. A package descriptor whose `line` template puts a letter
+  directly after `{version}` is refused when the install parser validates it.
 - The daemon-backed tests install the built archive through `pohunek plugin
   install --catalog`, the way a host with a catalog trust anchor does: the test
   process generates a throwaway signing key, gives the daemon an anchor that
@@ -605,8 +608,8 @@ absence of egress).
   package's probe accepted the real release; screens and titles are read through
   the package manifest as well), the approval prompt, and the hook delivery.
   The hooks and their trust come from the launch's own `-c hooks=...` override,
-  so the real home is never touched. Run them with
-  `POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli --test all --
+  so the real home is never touched. Run them with `cargo build -p pohunek-cli --bin pohunek --features pohunek-cli/test-util` first, then
+  `POHUNEK_CODEX_E2E=1 cargo test -p pohunek-cli-daemon-tests --test all --
   --include-ignored --test-threads 1 codex_package::`; without the variable and a `codex` on
   `PATH` they fail by name instead of skipping.
 - The `codex-package` CI job installs exactly the locked release from npm
@@ -620,11 +623,12 @@ and put it first on `PATH`, move the current captures to
 `POHUNEK_CODEX_CAPTURE_DIR` set to the absolute path of `compat/codex/screens`:
 
 ```bash
+cargo build -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 cargo build -p pohunek-session-worker --bin pohunek-sessiond
 PATH=<npm prefix>/bin:$PATH POHUNEK_CODEX_E2E=1 \
   POHUNEK_CODEX_CAPTURE_DIR=$PWD/compat/codex/screens \
   POHUNEK_WORKER_BIN=$PWD/target/debug/pohunek-sessiond \
-  cargo test -p pohunek-cli --test all -- --include-ignored --test-threads 1 \
+  cargo test -p pohunek-cli-daemon-tests --test all -- --include-ignored --test-threads 1 \
   codex_package::captures::capture_the_real
 ```
 
@@ -634,7 +638,7 @@ one under a Cargo profile `deps` directory, so the test support cannot derive
 the worker beside it.
 
 That runs the six capture tests, all in
-`crates/cli/tests/codex_package/captures.rs`:
+`crates/cli-daemon-tests/tests/codex_package/captures.rs`:
 `capture_the_real_codex_screens` (idle, a held
 turn, a streaming reply, the screen after a turn, a tool approval, each at every
 width, with the program-status sequences and `alternate-screen.fact`),

@@ -21,7 +21,8 @@ Start with public, non-destructive inspection:
 2. Run `pohunek session inspect <target> --json`.
 3. Record `runtime.state`, `runtime.worker_id`, `runtime.worker_instance_id`,
    decimal-string `runtime.runtime_generation`, `runtime.last_connected_at`,
-   and `runtime.loss_reason`.
+   `runtime.loss_reason`, and for a lost runtime `runtime.loss_detected_at` and
+   `runtime.loss_group`.
 4. On the session's host, run `pohunek service status --json`. Each entry in
    `workers` is one worker generation (`session_id`, `generation`,
    `service_id`, `state`, `pid`, and the proven executable and arguments). A
@@ -114,17 +115,20 @@ has `action` `prompt-submit` (see the hook failure trace below), and a hook
 asset older than integration version 15 registers no `UserPromptSubmit` hook, so
 `pohunek integration status --agent claude` reports it `outdated`; reinstall it.
 
-The worker logs one `worker.identity.answered` INFO event per private
-`identity_report`, from the parsed request to the written response, with
-`identity.accepted`, `identity.delivered` (whether the response write
-succeeded) and the durations `identity.lock_wait_us` (wait for the worker
-state), `identity.persist_us` (the durable journal writes, fsync included) and
-`identity.answer_us` (the whole answer). Compare `identity.answer_us` with the
-reporter's own `elapsed_ms` for the same send (`Reporter.worker_sends` of the
-Hermes hook reporter): a report that missed the hook deadline (0.25 s by
-default, 1.0 s at most) while `identity.answer_us` is small never reached the
-worker's handler in time, and one with a large `identity.persist_us` waited on
-the journal write. The event carries no claim payload or native reference.
+For a private `identity_report` that reaches the timed answer path, the
+worker logs `worker.identity.answered` INFO with `identity.accepted`,
+`identity.delivered` (whether the response write succeeded) and the durations
+`identity.lock_wait_us` (wait for the worker state), `identity.persist_us`
+(the durable journal writes, fsync included) and `identity.answer_us` (the
+whole answer, from the parsed request to the written response). A report the
+peer attestation refuses before the lock takes the generic refusal and logs
+only `worker.identity.rejected`, with no `worker.identity.answered` line.
+Compare `identity.answer_us` with the reporter's own `elapsed_ms` for the
+same send (`Reporter.worker_sends` of the Hermes hook reporter): a report
+that missed the hook deadline (0.25 s by default, 1.0 s at most) while
+`identity.answer_us` is small never reached the worker's handler in time,
+and one with a large `identity.persist_us` waited on the journal write. The
+event carries no claim payload or native reference.
 
 At every Claude main-turn end the state hook sends the worker a snapshot of
 Claude's running background tasks. The worker logs one
@@ -216,7 +220,7 @@ release. When a turn that listed tasks is missing from the background, look
 for one of these events in the log, or for a Claude main turn that never
 ended, because the snapshot is sent at the end of each turn.
 
-When a Claude main turn ends without a `snapshot.applied` event, check in this
+When a Claude main turn ends without a `worker.subagent.snapshot.applied` event, check in this
 order: a `worker.identity.rejected` warning with `identity.operation`
 `subagent_snapshot` (the worker refused the snapshot, for example a task list
 over a bound); the hook-side cases in which no snapshot is sent (a missing or
@@ -228,9 +232,23 @@ reports it `outdated`; reinstall it); and a session worker started by a release
 without the snapshot claim, which refuses it.
 
 A claim, snapshot or identity report that never reached the worker log (no
-`claim.ignored`, `claim.refused`, `snapshot.applied`, `identity.answered` or
-`identity.rejected` line) was dropped by the state hook itself, which always exits 0 so it never
-breaks the provider. The hook records why in the hook failure trace,
+worker outcome line for it, and for a subagent start or stop no phase change
+in the journal either: for an identity report, `worker.identity.rejected`
+when the worker refused it or `worker.identity.answered` when it reached the
+timed answer path; for a subagent snapshot,
+`worker.subagent.snapshot.applied` when admitted or
+`worker.identity.rejected` when refused; for a subagent start or stop,
+`worker.subagent.claim.ignored` or `worker.subagent.claim.refused` when the
+claim changed nothing, `worker.identity.rejected` with `identity.operation`
+`subagent_start` or `subagent_stop` when the peer attestation, the hook
+schema admissibility or `hook_claim_valid` refused it, and no line when it
+applied; for prompt acceptance,
+`worker.prompt_accepted` when applied or `worker.identity.rejected` when
+refused) was dropped by the state hook itself, which always exits 0 so it
+never breaks the provider. An applied start or stop leaves no line because
+its outcome is the row it changed: read the child's phase with
+`pohunek session inspect <target>` before reading the missing line as a dropped
+claim. The hook records why in the hook failure trace,
 `~/.local/state/pohunek/logs/pohunek-hooks.jsonl` (the pohunek log directory;
 the worker passes the path to every managed child as `POHUNEK_HOOK_TRACE_PATH`
 and the rotation size as `POHUNEK_HOOK_TRACE_MAX_BYTES`). One file serves
@@ -264,7 +282,9 @@ The `reason` codes:
   start identity could not be read): the hook could not build or route the
   claim;
 - `worker_unreachable` (connect failed, `detail` the errno),
-  `worker_timeout` (no answer within the 0.5 s socket timeout),
+  `worker_timeout` (no answer within the report budget: the announced retry
+  deadline for the identity report and the Claude release, 0.5 s otherwise
+  and on the daemon fallback),
   `worker_closed` (no usable answer line; `detail` an errno, `empty` or
   `malformed`);
   A hook timeout means no answer arrived within the deadline, not that the
@@ -348,6 +368,11 @@ Interpret runtime states as follows:
   that held the worker is gone (look at `journalctl -u user@<uid>.service` in the
   system journal for its memory verdict) or `host_restarted` after a reboot; no
   `loss_cause` means the journal proved neither.
+  When several sessions were lost together, `pohunek session lost --json` shows
+  their groups (`loss_group`, first detection time, causes and the recoverable
+  count). Before any recovery, `pohunek session recover --group <id> --dry-run`
+  reports each member as `would_recover` or `not_recoverable` with the reason a
+  resume would return; it changes nothing.
   When the daemon observed the end
   (the worker job ended and was retired, a host restart) the session shows
   `failed` with no activity; a loss without that proof (reason
@@ -603,10 +628,15 @@ and the daemon log has the panic.
   lost, and a child that left the worker's job keeps the removal refused until
   it is ended by hand.
 
-Workers live only as long as the login session. Closing a terminal or locking
-the screen is safe. Logging out or rebooting ends every worker job; after the
-next login the daemon reports those sessions `lost` with `runtime_lost` and
-never restarts them. Use `pohunek session resume <id>` to recover a session
+Workers live only as long as the login session. Closing a terminal, restarting
+or upgrading the daemon, or locking the screen is safe. Logging out, rebooting
+or a worker failure ends the job. So does the end of the user service manager:
+on Linux `user@<uid>.service`, where a global OOM kill ends every worker in its
+cgroup; on macOS the `gui/<uid>` launchd domain, which logout ends. A jetsam kill
+ends the macOS worker itself. The session becomes `lost` with `runtime_lost`
+(`loss_cause=user_manager_lost` when the user manager is gone). After logout or
+reboot the daemon reports those sessions `lost` at the next login; it never
+restarts them. Use `pohunek session resume <id>` to recover a session
 with a native recovery reference into a new worker generation.
 
 Restarting the daemon job is safe for workers, but it closes current public
@@ -665,7 +695,19 @@ and `authority_from`), whether the worker answered the probe (`unanswered,
 screen only` when the gate is declared and closed; `not reported` when the
 release is unknown) and the age of the last applied evidence. A closed gate
 with an unknown release is the state of a session reattached after a daemon
-restart: its worker may still answer the probe, and its records are ignored. Empty text is meaningful: for example,
+restart: its worker may still answer the probe, and its records are ignored.
+The `explain` section answers "why this state": `manifest` (origin
+`package`, `profile_override` or `builtin`, and the SHA-256 of its source, so a
+stale override file is visible), `outcome` (`rule_matched`, `rule_suppressed`,
+`no_rule_matched`, `no_manifest`, `detection_disabled`), the `winner` with its
+priority, region and flags, the `suppression` reason (`skip_state_update` for a
+viewer overlay, `program_status_record` when a held record decided), the
+`pending` candidate with its confirmations, and one `rules` entry per rule
+(`won`, `outranked`, `no_match`, `region_absent`, `composer_fact_unknown`,
+`needs_held_record`, `authority_open`). `no_rule_matched` means the byte
+fallback decides, which `status.state_source: process` shows. A manifest that
+does not parse never runs: the package install or the doctor names the kind of
+failure (and the line and column of a TOML error) without quoting the manifest. Empty text is meaningful: for example,
 `last_non_empty_above_prompt_box` is empty without a complete prompt box. The
 preview waits for accepted agent/configuration changes before rendering.
 `session_detection_response_too_large` means the complete diagnostic would

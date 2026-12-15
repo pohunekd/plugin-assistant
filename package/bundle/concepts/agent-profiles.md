@@ -22,8 +22,10 @@ host override manifests through the same bounded, contained loader used at
 launch. A configured profile's valid override takes precedence over its base
 runtime manifest; an empty override is valid and disables detection. A missing
 or malformed referenced override fails its profile check, while an invalid
-unreferenced override is a warning. Doctor details never include manifest
-contents or host paths.
+unreferenced override is a warning. A launch through a profile whose override
+manifest does not parse is refused with `invalid_profile`, which names the
+failure's line and column. Neither a doctor detail nor a refusal quotes a host
+override's contents or its host path.
 
 The assistant should run on a capable coding-agent runtime. The design ranking
 prefers a user-defined `pohunek-assistant` profile when available, then `codex`,
@@ -90,6 +92,7 @@ probe: the lookup starts in `/` and reads the owner's global/system
 selection, while the launch may run the project's release. A runtime package can declare its own supported range with a data-driven probe
 (`version_probe = { parser = "semver-v1", args, min, below }`, or `semver-line-v1` with an extra
 `line` template such as `codex-cli {version}` for a banner that wraps the release, or
+`semver-prerelease-line-v1` for a semver pre-release such as `0.171.0-alpha.13.2`, or
 `semver-revision-line-v1` for a `1.4.13-R2` release); the daemon applies the
 same sandboxed, bounded probe and the same `version`/`supported`/`agent_runtime_unsupported`
 behavior to it, with only `PATH` inherited so interpreter scripts resolve (the Pi
@@ -362,6 +365,46 @@ honored only on the local control socket; a remote caller gets
 `package.bind_profile` rewrite the profile text, so existing sessions of that
 profile need the flag once. Profile values never appear in these errors.
 
+## Crash-recovery note
+
+A resume of a lost runtime writes one note into the relaunched agent's prompt, so
+an agent that was relaunched into the conversation it already had learns that its
+runtime died there and that the background shells, subagents and monitors of that
+runtime ended with it. A resume after a clean exit recovers no crash and gets no
+note. The host default lives in the `[recovery_note]` table of `service.toml`
+(see [setup](../guides/setup.md)); a profile may override it with its own
+optional table:
+
+```toml
+[recovery_note]
+mode = "prefill"
+template = "Pohunek recovered this session after its runtime was lost at ${loss_detected_at}. Background shells and subagents of that runtime are gone."
+```
+
+`mode` is `off`, `prefill` (typed at the prompt, not submitted) or `submit`
+(typed and submitted). `template` holds the text; the variable set is closed and
+is documented in the "Crash-recovery note" section of the public API reference.
+Each key the table names overrides the host's value in either direction, so a
+profile can turn off a note the host writes, while a key it omits keeps the
+host's value.
+The caller's opt-out (`recovery_note: false` on `session.resume`,
+`--no-recovery-note` on the CLI) turns the note off whatever these tables say.
+
+`[recovery_note]` is deliberately not part of the profile revision: editing it,
+or adding it to a profile that had none, takes effect on the next resume of an
+already launched session without `--accept-profile-change`. The revision covers
+the launch shape, and the note only changes what a relaunch is told. The
+exclusion is a byte cut, so it holds only for the layouts the cut claims: a
+standard `[recovery_note]` table, an inline table, or dotted
+`recovery_note.…` lines on consecutive lines leave no trace in the revision.
+A dotted table scattered among other keys still moves the revision, and so
+does any other edit to the file around the table (a comment or blank line
+added as its own line). Moving the table together with the blank-line
+separator directly above its header does not move the revision: the cut
+takes the whitespace-only lines directly above the header with the table.
+A preset
+may carry the table too and merges it key by key over its parent's.
+
 ## Creating a profile
 
 `pohunek plugin profile create <name> --base <runtime>` (the wire method
@@ -605,7 +648,7 @@ effort = "med"
 ```
 
 A file whose root holds a `[preset]` table is a preset. It may hold only
-`[preset]`, `display_name` and `audience`; any launch key (`base`, `args`,
+`[preset]`, `display_name`, `audience` and `recovery_note`; any launch key (`base`, `args`,
 `env`, `program`, `secret_env`, `options`, `package`, `digest`, `manifest`,
 `resume`, `input_rules`) is `invalid_profile`. `parent` must name a full host
 profile file: a bare runtime, a missing file or another preset is refused,

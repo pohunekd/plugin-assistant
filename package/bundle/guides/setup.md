@@ -137,6 +137,17 @@ invalid or repeated entry makes the configuration load fail with the named key a
 position. An absent table or an empty list trusts no repository, which is also the state of
 a daemon started without `service.toml`. The installer omits the table while the list is
 empty, and a previous release reports it as an unknown table.
+The optional `[attach] ownership = "last_wins"` key is the role a client asks
+for on its first attach of a session (see [sessions](../concepts/sessions.md)):
+`last_wins`, the default, has the newest attach take the session from the client
+that holds it, and `sticky` has it ask for `auto`, so it owns the session only
+when nobody else does. Any other value, or a non-string, makes the daemon refuse
+startup with the named configuration error. An automatic reconnect after a
+network drop always asks for `auto`, whatever the policy, so a waking client
+never takes the role back from a terminal that took it on purpose. The installer
+omits the table while the value equals its default, a daemon started without
+`service.toml` uses `last_wins`, and a previous release reports the table as an
+unknown table and keeps it.
 `namespace.session_tmp_root` is the directory below which each session's private
 `TMPDIR` lives (`<root>/<store key>/<session id>`). A fresh install and an upgrade of
 a schema-7 file record `<cache_dir>/session-tmp` explicitly, so nothing moves until you
@@ -175,6 +186,36 @@ daemon refuse startup with the named configuration error, and the writer omits
 the table while every key equals its default, so a previous release still reads
 the file unless the operator set a key. Concurrent inventories probe each
 program once. The daemon reads edits when it starts.
+The optional `[recovery]` table holds `loss_group_window_ms = 120000` (`1..=600000`):
+the window within which runtime losses detected while the daemon runs join one
+loss group (`session lost`, `session recover --group`). A loss found by the
+startup reconcile pass always forms one group, whatever the window. The writer
+omits the table while the key equals its default, so a previous release still
+reads the file unless the operator set it. Lowering the window splits one
+incident into several groups; raising it can merge unrelated losses. The daemon
+reads edits when it starts.
+The optional `[recovery_note]` table configures the note that a recovery of a
+lost runtime writes into the relaunched agent's prompt (see
+[agent profiles](../concepts/agent-profiles.md#crash-recovery-note)). A session
+resumed after a clean exit gets no note.
+`mode = "submit"` is the default: `off` writes no note, `prefill` types it
+without submitting it, and `submit` types and submits it. The optional
+`template` (at most 4096 bytes) is the note text, rendered with the closed
+variable set the public API reference documents (its "Crash-recovery note"
+section); without it the core default one-line note is used. The optional
+`ready_grace_ms = 5000` (`1..=600000`) is how long the note waits for the resumed
+agent to show an editable prompt before it is dropped; the resume itself never
+waits, so a long grace delays only the note. An unknown `mode` value, a
+`template` that is not a string or is above the bound, or a `ready_grace_ms`
+outside its range makes the daemon refuse startup with the named configuration
+error; a template naming an unknown variable is accepted, writes nothing
+(`template_invalid`), and is reported by `pohunek doctor`, because a recovery
+must never be blocked by its note. The doctor check reads both this table and
+the `[recovery_note]` table of every installed agent profile, since a profile
+template overrides the host one for its sessions. A session's profile overrides
+`mode` and
+`template` key by key. The installer omits the table while every value equals
+its default, so a previous release still reads the file.
 The optional `[worker_journals]` table holds `max_age_days = 7` (`1..=365`): how
 long the journal directory `<state>/workers/<session>/` of a session that no
 longer exists must be untouched before the daemon's startup collection may
@@ -183,6 +224,46 @@ table while the key equals its default, so a previous release still reads the
 file; a previous release that reads the table reports it as an unknown table
 and keeps the journals. Removing a session deletes its journal directory right
 after its record.
+The optional `[memory_bounds]` table (Linux only; launchd enforces no per-job
+memory bound and the daemon ignores the table on macOS) sets the systemd memory
+limits of the workers and the session slice. `session_high`, `session_max` and
+`session_swap_max` apply as `MemoryHigh`, `MemoryMax` and `MemorySwapMax` of each
+worker generation's transient unit; `slice_high`, `slice_max` and
+`slice_swap_max` apply the same properties to `pohunek-<ns>-sessions.slice`.
+Each key is optional and an unset key leaves that limit off. A value is a byte
+count with an optional `K`, `M`, `G` or `T` suffix (base 1024), or `N%` (`1..=100`)
+of physical RAM, resolved from `MemTotal` when the bound is applied. Every byte
+bound but a swap bound (which may be `0` to forbid swap) is at least 256 MiB,
+`high` must not exceed `max`, and `session_max` must
+not exceed `slice_max` when both are set. The daemon applies the slice bounds at
+every start, so edit the file and restart the daemon. The live workers already sit
+in the slice, so a slice bound below the memory or swap the slice holds at that
+moment is held back: the daemon logs a warning, keeps the slice's current value
+for that property, and `pohunek doctor` reports `memory_bounds` as `warn` until a
+later restart finds the sessions below the bound. Worker bounds apply to new
+worker generations only; a live worker keeps the bounds it started with, and
+`pohunek doctor` reports the difference. Enforcement needs the memory controller
+delegated to `user@<uid>.service`: `cgroup.controllers` in its cgroup directory
+must list `memory`, otherwise systemd accepts the bounds and enforces nothing.
+Set `session_high` below `session_max` so the kernel throttles a worker before it
+kills it. After a rollback to the previous release the table is ignored and new
+worker generations start unbounded.
+The optional `[memory_watch]` table configures the daemon's Linux memory-pressure
+watcher. It samples `/proc/meminfo`, `/proc/pressure/memory` and each live
+session's cgroup `memory.current` and `memory.swap.current` every
+`sample_interval_ms = 30000` (`5000..=600000`). The levels are Normal, Warning and
+Critical. `available_warn_percent = 15` and `available_critical_percent = 5` set
+the `MemAvailable` thresholds (critical must sit below warn), and
+`swap_free_warn_percent = 25` and `swap_free_critical_percent = 10` set the free
+swap thresholds, which are ignored on a host without swap.
+`psi_some_avg60_warn_percent = 20` and `psi_full_avg60_critical_percent = 10`
+set the PSI `avg60` thresholds, ignored without `/proc/pressure/memory`; each
+must lie strictly above `clear_margin_percent`.
+`clear_margin_percent = 5` is the hysteresis a signal must clear before its level
+ends, `confirm_samples = 2` (`1..=10`) is the number of consecutive samples that
+debounce a level change, and `top_sessions = 3` (`1..=10`) is how many sessions
+the notification names. `enabled = true` turns the watcher off when `false`. The
+daemon reads both tables when it starts.
 `<ns>` is a 12-hex-digit namespace derived from the user ID and the state and
 runtime roots, so separate installations never touch each other's jobs.
 They never share a prefix either: the first install claims it in
@@ -288,8 +369,15 @@ held.
 `pohunek service
 upgrade` installs the package itself after a committed upgrade to a newer version
 (`--no-assistant-package` skips it) and reports the outcome as `assistant.install`,
-with `not_published` and `pohunek setup` while the index does not list it yet;
-`pohunek assistant` prints a note for an older bundle.
+with `not_published` and `pohunek setup` while the index does not list it yet,
+and `current` when the selected package already is the highest admitted
+version for the upgraded core — a forward-compatible package on a later
+core minor is current, never `not_published` or outdated;
+`pohunek assistant` prints a note only while the serving daemon's
+verified stored signed index copy lists a newer bundle for its core
+than the selected one (or the bundle names a newer core minor than the
+daemon's); the listing travels in the `assistant.materialize` result,
+and the launch itself reads no network.
 `--hooks none|all|<agent[:profile]>,...` (default `all`) limits the hooks to
 none or to the listed agent homes: the preview, the result and `--dry-run
 --json` then list only the selected homes (and the gaps about their profile
@@ -311,8 +399,9 @@ changed while the preview was shown stops the run before any change.
 The subcommands are:
 
 - `pohunek setup config` writes a default `attach.conf` (the `pohunek attach`
-  reconnect settings, the remote liveness bounds and the
-  `attach_program_status` switch for its OSC 7501 records, every key commented
+  reconnect settings, the remote liveness bounds, the
+  `attach_program_status` switch for its OSC 7501 records and the
+  `attach_ownership` role for the first attach, every key commented
   at its default) and the
   `prompts/issue.tmpl` and `prompts/pr.tmpl` templates the daemon resolves for
   project actions. Existing files are never overwritten unless `--force` is
@@ -337,7 +426,12 @@ fails; optional capabilities are at most `warn`.
 
 Linux: `bin:git` (required), `bin:codex`, `bin:claude`, the socket, state and
 log directory writability checks, one `<overlay>_cli` check per configured
-overlay (`netbird_cli` for the default NetBird overlay), and `schema_version`.
+overlay (`netbird_cli` for the default NetBird overlay), `overlay_coexistence`
+(a warning, only when `overlays.toml` lists both `netbird` and `tailscale`: the
+Tailscale client's firewall rule drops NetBird traffic until it is removed, see
+[Run NetBird and Tailscale together](tailscale.md#run-netbird-and-tailscale-together);
+macOS never reports it), `schema_version`, and the daemon-side `memory_bounds` and
+`memory_pressure` checks (both platforms; see the table below).
 The provider and port the remote listener uses come from the optional
 `overlays.toml`; see [Remote hosts](remote-hosts.md#overlay-configuration).
 A provider CLI that is missing or untrusted fails its check when
@@ -373,6 +467,8 @@ For detailed hook findings, including Python interpreter readiness, run
 | `service_search_path_agents` | `warn` | CLI doctor only, macOS, with an installed `service.toml` that records a search path: `claude` or `codex` resolves through the search path your login shell reports now but not through the one recorded in `service.toml`, so the daemon, which runs with the recorded path, does not find it (an agent profile with an absolute `program` still starts). The detail names the program and where the login shell finds it; compare with `pohunek service refresh-path --dry-run`, then record the path with `pohunek service refresh-path`. The probe runs the same bounded login-shell discovery as `refresh-path`, takes no transaction lock and reports nothing when the shell fails or hangs, on a host that records no path, without an installation that loads and verifies (for example a runtime root that does not exist yet), or while a transaction record is pending (`pohunek service status` names it). `ok` when every program the login shell resolves also resolves through the recorded path. |
 | `working_directory` | `fail` | CLI doctor only: the current directory cannot be determined (removed or unreadable), so `filesystem_access` cannot probe it. Run doctor from an existing readable directory. |
 | `worker_executable` | `fail` (or `warn` for an older worker without capability reporting) | The daemon probes the worker executable used by its active supervision with a bounded, scrubbed `--protocol-info` call. Missing or unsafe executables, malformed capability data, unreadable journal schemas, and non-overlapping private protocol ranges fail with fixed redacted remediation. A worker that exits unsuccessfully for `--protocol-info` but returns a valid `pohunek-sessiond <version>` from bounded `--version` is reported as unverified (`warn`); malformed successful capability output is an error. `pohunek doctor` prefers the daemon's result. Without a reachable daemon the CLI derives the candidate like `pohunek daemon start`: installed `service.toml`, then `POHUNEK_WORKER_BIN` (any present value is used, an empty one included, and rejected unless absolute), then next to the located `pohunekd` (made absolute). |
+| `memory_bounds` | `warn` | Daemon-side. Compares the effective `MemoryHigh`, `MemoryMax` and `MemorySwapMax` of the session slice and of each live worker with `[memory_bounds]`. Warns when the memory controller is not delegated to `user@<uid>.service` (the bounds are accepted but not enforced), when the slice differs from the config (restart the daemon), or when a live worker runs under older bounds. `ok` with "no bounds configured" when the table is absent; on macOS `ok` with "launchd enforces no per-job memory bound". |
+| `memory_pressure` | `warn` | Daemon-side. Reports the watcher level, `MemAvailable`, free swap and PSI `avg60`. Warns at Warning or Critical, when PSI is unavailable, or when the last sample failed. `ok` with "disabled" when `[memory_watch] enabled = false`; on macOS the check reports "not sampled on this platform". |
 | launchd checks (`launchd_domain`, `launchd_definitions_dir`, `launchd_log_dir`, `launchd_agents_dir`, `launchd_job`) | see below | Required only for a native launchd service (`--service-config`). A `--dev-subprocess` daemon (for example over SSH, with no `gui/<uid>` domain) omits them. When a daemon answers, `pohunek doctor` takes the launchd checks from its own report: a subprocess daemon reports none, so the CLI drops its local copies even when a `service.toml` is installed, and a native daemon's are merged with the local ones. Only when no daemon answers does the CLI infer the mode from `service.toml` (installed means native, otherwise unknown); an unknown mode reports them but a failure is at most a `warn`. |
 | `launchd_domain` | `fail` when absent, `warn` when inconclusive | `launchctl print gui/<uid>` (fixed `/bin/launchctl`, argv only, 10 s deadline) reports whether the graphical domain exists. `pohunek doctor` calls `daemon.doctor` with a request timeout derived from that deadline plus reply headroom, so a wedged `launchctl` is reported by the daemon instead of the client giving up first. A bare SSH session without a console login has none. |
 | `launchd_job` | `fail` for a failed job, or a loaded job without a process while no daemon answers; else `warn` | CLI doctor only: the installed daemon job's state from `pohunek service status`. launchd reports a loaded job as `running` or `unknown` (no process) and records no exit, so an `unknown` job is fatal only when the doctor also cannot reach the daemon. Not installed is a `warn`; a manually started daemon is valid. A pending install or upgrade is reported alongside the job state, never instead of it. |

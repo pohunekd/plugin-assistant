@@ -184,7 +184,13 @@ The same two commands run locally:
 - `cargo xtask plugin features-check [--index <file>]` fails when a required
   runtime feature is missing from the registry
   (`crates/daemon/src/agent/host/fixtures/features.txt`, the same snapshot
-  the append-only guard compares `RUNTIME_FEATURES` against). It collects
+  the append-only guard compares `RUNTIME_FEATURES` against). The descriptor
+  key set is guarded the same way from the other side: the daemon test in
+  `host::descriptor_keys` derives every accepted descriptor and
+  detection-manifest key path from the `Raw*` types and compares it with
+  `crates/daemon/src/agent/host/fixtures/descriptor-keys.txt`, so a key,
+  variant or shape change lands only with the feature that owns it. The
+  guard is test-only and never refuses a published descriptor at load. It collects
   `requires` from `runtime-packages/*/runtime.toml` and from every `runtime`
   entry of an index document (the archive each entry lists is fetched from
   its `url`, verified against the entry's digest and read for its descriptor;
@@ -329,6 +335,45 @@ A plugin that needs a core capability that does not exist gets it in a core pull
 request first, behind a runtime feature, and adopts it against the nightly kit.
 There is no paired core-and-plugin merge, and no plugin-specific patch to core.
 
+Two range rules follow from the declaration:
+
+- The supported upstream range (`version_probe.min`/`below`) runs to the
+  next major release of `min`, never to the next minor, and an official
+  package always declares `below`: a missing `below` would admit a new
+  upstream major without a package release reviewing it. See
+  [Declaring a version probe](runtime-packages.md#declaring-a-version-probe).
+- The index entry's `core` floor is the highest of the required features'
+  `since` versions, the first core accepting the descriptor's `runtime_api`,
+  and the first core whose descriptor schema parses the descriptor; never
+  `built_with`, which records only the admission rebuild tag. A context
+  entry has no descriptor, so its floor is the higher of the first schema 2
+  core and the minor of `built_with`, which for a context entry states the
+  core its content describes. See
+  [Choosing the core floor of an index entry](runtime-packages.md#choosing-the-core-floor-of-an-index-entry).
+
+A plugin release is forward compatible: it keeps working on later core
+releases of the same major until a new plugin release is required. The
+index entry's `core` range runs from that computed floor to the next
+major (`>=<floor>, <1.0.0` while core is 0.x), never to the next minor.
+For a context package the forward rule is the newest older bundle:
+selection stays the highest admitted entry the host supports, the range
+starts at the `built_with` minor and excludes the next major, and the
+package version's major.minor equals `built_with`'s, so a host on a later
+core minor with no newer bundle keeps the nearest older one and a host
+older than every build gets none:
+the 1.0.0 cliff is intended, and at a major core release a new plugin
+release is required (the range never admits the new major). A same-major
+core release by itself therefore does not require a plugin release; the
+published entry already admits the new core. A new plugin release is
+required when the runtime API changes (`SUPPORTED_RUNTIME_API` or a
+required runtime feature), when the descriptor/bundle schema changes
+(`SUPPORTED_SCHEMA`, the context descriptor shape, or the context
+reader's expected bundle shape), or, for runtime plugins, when the
+protocol changes (`PROTOCOL_VERSION`/`MIN_PROTOCOL_VERSION`, or a wire
+method, event or error a plugin depends on); otherwise it is optional
+and decided at release time. Each case names its detecting check in the
+release skill (step 9).
+
 ## Admission through the index
 
 The plugin index `pohunekd/pohunek-plugin-index` is the list of plugins that
@@ -383,7 +428,19 @@ install by id.
     decide integrity.
 - The pure predicates of an added entry are `cargo xtask index check-entry
   --entries <tree of the entry> --existing <admitted tree> --core-version
-  <X.Y.Z> --stage schema|core-range`, built at the pinned core tag. Stage
+  <X.Y.Z> --stage schema|core-range|core-floor`, built at the pinned core
+  tag. Stage `core-floor` additionally takes `--archive <FILE>` (accepted
+  only with that stage): it verifies the archive against the entry's digest
+  before parsing, computes the floor from the descriptor's `requires`, its
+  `runtime_api` and `fixtures/floor-rules.txt`, and refuses with
+  `predicate=core-floor` when the range admits a core below that floor. On
+  success it prints `lower_bound=` and `computed_floor=`; a declared floor
+  above the computed one passes, and the admission workflow warns on the
+  gap. A context entry opens no archive: it prints the higher of `0.42.0`
+  and the `built_with` minor as `computed_floor=` with the note `no
+  descriptor rules`, and the stage also refuses a context entry whose
+  package version's major.minor differs from `built_with`'s or whose range
+  admits the next major after `built_with`. Stage
   `schema` enforces the identity binding (`check_identity_binding` in
   `crates/xtask/src/plugin_index/admit.rs`): a runtime entry's package id is
   `pohunek.runtime.` plus the runtime id, a context entry's is
@@ -396,7 +453,7 @@ install by id.
   read -r`, never for `eval`. Stage `core-range`
   refuses a range that does not parse, names a pre-release, does not admit the
   pinned core or admits a core below `0.40.0`. A refusal exits 1 and prints
-  `predicate=<name>: <detail>`, where `<name>` is one of `schema`, `existing-tree`, `package-id-binding`, `refused-runtime-id`, `url-charset`, `identity-conflict`, `duplicate-digest`, `version-not-semver`, `version-not-release`, `duplicate-version`, `version-not-greater`, `core-range-unparsed`, `core-prerelease`, `core-excludes-core-tag`, `core-lower-bound` (the `Predicate` enum in
+  `predicate=<name>: <detail>`, where `<name>` is one of `schema`, `existing-tree`, `package-id-binding`, `refused-runtime-id`, `url-charset`, `identity-conflict`, `duplicate-digest`, `version-not-semver`, `version-not-release`, `duplicate-version`, `version-not-greater`, `core-range-unparsed`, `core-prerelease`, `core-excludes-core-tag`, `core-lower-bound`, `core-floor` (the `Predicate` enum in
   `crates/xtask/src/plugin_index/admit.rs`).
 - Without admission, an owner can still install a published archive by its
   digest (community tier); such an install is refused a runtime id the daemon
@@ -424,21 +481,19 @@ every checkbox links one doc line:
   environment and `attach-verified` are wired to publish
   `verified-index-v1.json` and `verified-index-v2.json` beside the official
   pair, and the tier is inert while `keys/verified.record.json` is not admitted
-  or the environment holds no `INDEX_SIGNING_KEY_VERIFIED`. Completing that
-  owner half does not make it publish, though: the workflow runs `xtask` at its
-  `CORE_TAG` of `v0.45.0`, which knows a single tier. At that tag `index build`
-  has no scope check at all, so `build-verified` succeeds and `sign-verified`
-  really signs the verified document with the verified key; the refusal comes one
-  job later, when `attach-verified` re-verifies the document through
-  `verify_index` -> `check_key_record`
-  (`crates/package/src/plugin_index.rs:796` at that tag), which rejects a key
-  record whose scope is not `official`. A signature is therefore produced and
-  then never published. The chain starts working once the
-  index repository bumps `CORE_TAG` past `v0.45.0` to a core release that
-  carries the tier-aware `index build`, and passes `--scope verified` to that
-  tier's `index build`, `index attach` and `index verify`; on this core all
-  three default to `official` and refuse the mismatch
-  (`crates/xtask/src/plugin_index/build.rs:223`). When it does publish, the tier
+  or the environment holds no `INDEX_SIGNING_KEY_VERIFIED`. That owner half is
+  all the tier waits for: the workflow runs `xtask` at its `CORE_TAG` of
+  `v0.46.1`, whose `index build`, `index attach` and `index verify` take
+  `--scope`, and the index repository passes `--scope verified` to all three
+  for that tier. They default to `official`, and `index build` refuses a key
+  record of the other tier
+  (`crates/xtask/src/plugin_index/build.rs:223`), so the official documents
+  are built as before. No verified signature has been produced yet: the
+  verified chain has run only as far as `index build` with a throwaway key
+  record. The index repository builds that `xtask` with
+  `--no-default-features`, because from core `v0.46.0` on its default
+  `libghostty` feature links a prebuilt library (`LIBGHOSTTY_VT_DIR`) that a
+  fresh core checkout does not have. When it does publish, the tier
   signs the same `official/` entries, so it is a second signature rather than
   a second package list. The `verified/<package_id>/<version>.toml` tree, its
   admission and the host-side resolution of the verified documents stay in
@@ -453,11 +508,17 @@ every checkbox links one doc line:
   by admission (`plugin-release.yml`), not entry data. `runtime_api` and
   required features stay in the package descriptor, checked by the install
   path and previewed with `pohunek plugin compat`.
-- Core cap: there is no "last proved core" upper cap on an entry range.
-  Admission already refuses a range that excludes the pinned core tag
-  (`core-excludes-core-tag`, `crates/xtask/src/plugin_index/admit.rs:425`);
-  plugins are re-proved per core release, and the fix for a failed re-proof
-  is de-admission.
+- Core cap: there is no "last proved core" upper cap on an entry range:
+  the range runs from the computed floor to the next major (see
+  [Compatibility declaration](#compatibility-declaration)), never to the
+  next minor. Admission already refuses a range that excludes the pinned
+  core tag (`core-excludes-core-tag`, `crates/xtask/src/plugin_index/admit.rs:425`);
+  runtime plugins are re-proved per core release (the release plugin
+  proof is runtime-only), and the fix for a failed re-proof is
+  de-admission. A context package such as the assistant is not re-proved
+  per core release: the published-shape bundle test in
+  `crates/knowledge/tests/` keeps its reader honest against the oldest
+  admitted bundle shape.
 - Default URLs and the channel file: the official index URLs are compiled into
   the CLI (`crates/cli/src/commands/plugin_index.rs:32`, `:52`), and the
   channel file (`plugin-index-channel.json`) names only the endorser key id

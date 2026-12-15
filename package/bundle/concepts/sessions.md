@@ -20,8 +20,19 @@ with `pohunek attach`.
 Exactly one attached client owns a session's PTY size and input; other attached
 clients are viewers whose input is dropped and whose resize is refused. The
 owner and the attached clients are visible on `pohunek session inspect`
-(`attach_ownership`). A viewer attach prints a notice in the CLI. A disconnected
-owner's grace lapses on the daemon's own timer at the deadline, so a connected
+(`attach_ownership`); a client recognises its own entry by the `stream_id` its
+attach returned. A viewer attach prints a notice in the CLI. The newest attach
+takes the session by default (the `last_wins` policy of `service.toml`), so a
+terminal opened after another device forgot to detach is not left a viewer with
+the wrong geometry; `pohunek attach --viewer` watches deliberately without
+claiming anything, and `o  Take ownership` in the `Ctrl-\` attach menu promotes
+the terminal that is already attached. The daemon publishes every role change as
+an `attach_ownership` event, so an attached terminal's `role:` header follows a
+claim, a displacement, or a promotion without reconnecting. An automatic
+reconnect after a network
+drop never takes the role back, so a waking laptop does not steal a session a
+terminal took on purpose. A disconnected owner's grace lapses on the daemon's own
+timer at the deadline, so a connected
 `auto` client is promoted and the worker learns the role before a later
 terminal query is answered. A reattach
 after a short outage replays only the missing output instead of repainting
@@ -39,7 +50,9 @@ Automation can observe a managed terminal without attaching. Use
 `links` array lists the `http(s)` URLs in the text and the OSC 8 hyperlinks with
 their first cell; they are data only, nothing opens a URL),
 `pohunek session detection <target> --json` for the active detector's region
-previews and complete supported region-kind set,
+previews, complete supported region-kind set and an `explain` section that says
+why the detector holds its activity (the manifest, the winning rule, every
+rule's outcome, a suppressed winner and the pending candidate),
 `pohunek session read <target> --source recent --lines 100 --json` for the newest
 bounded current-screen text. Current workers safely report `source_used:
 "visible"` for recent, unwrapped, and detection requests because they do not
@@ -1274,6 +1287,31 @@ processes first. Web removal only calls `session.remove` and so never consent. A
 a daemon without the method the CLI reports `method_not_found` with an upgrade
 hint.
 
+A `lost` runtime records when the daemon committed the loss (`loss_detected_at`)
+and the loss group it belongs to (`loss_group`, an `lg-` id). The losses of one
+daemon-start reconcile pass share a group; live losses share the open group
+while each is detected within `[recovery] loss_group_window_ms` (120 s by
+default) of the group's latest member. Both fields clear when the runtime leaves
+`lost`, and a loss recorded before they existed has neither. `pohunek session
+lost` lists the groups, and `pohunek session recover` resumes a group's members
+one at a time through the same explicit `session resume`; see
+[debug a session runtime](../runbooks/debug-session-runtime.md).
+
+A resume of a lost runtime writes one note into the relaunched agent's prompt,
+so an agent relaunched into the conversation it already had learns that its
+runtime was lost and that the background shells, subagents and monitors of that
+runtime ended with it. The note is on by default and submitted. `[recovery_note]`
+in `service.toml` sets the host's mode (`off`, `prefill`, `submit`) and template,
+a profile's `[recovery_note]` overrides either key, and `session resume
+--no-recovery-note` turns the note off for one call. It is rendered from the
+record of the lost runtime and waits for the agent's editable prompt within
+`ready_grace_ms`; it is never typed into an approval dialog and never carries a
+byte that could end its own input framing. The resume does not wait for it: the
+answer carries `SessionInfo.recovery_note`, which settles (`prefilled`,
+`submitted`, `blocked`, `not_ready`, `refused`, `disabled`, `template_invalid` or
+`failed`) after the resume answered. See the "Crash-recovery note" section of the
+public API reference.
+
 Reconciliation joins the service manager's jobs with worker sockets and
 journals for each worker generation. It reports `runtime_lost` when a worker's
 job ended while its journal still said live, after sweeping that generation's
@@ -1388,6 +1426,12 @@ default):
   to answer before the attach stream fails and the attach reconnects (default
   30; at least twice the interval, a whole number of seconds of at most 32767,
   at most 127 keepalive probes, and `0` turns the detection off).
+- `attach_ownership` is the role this terminal asks for on its first attach of a
+  session (`auto`, `take` or `viewer`); any other value is refused with a
+  diagnostic naming the key, the value and the accepted set. The key wins over
+  the host's `[attach] ownership` policy, and an absent key follows it. It is
+  read once per attach: an automatic reconnect repeats `viewer` and asks for
+  `auto` otherwise, never for `take`.
 
 The liveness bounds cover the overlay (TCP) transport only: the local
 unix-socket attach has no kernel keepalive, and a reset or a broken pipe there
@@ -1833,7 +1877,9 @@ of the launch process, and a descendant's report naming the launch process
 counts as that process's report; every process in the agent's PTY subtree runs
 as the owner, so this rule attributes reports and does not authenticate them.
 Under every schema the worker refuses a report from a process that is neither
-the process it names nor a descendant of it (`peer_outside_subject`). The rule
+the process it names nor a descendant of it (`peer_outside_subject`). This check
+runs once the worker has read the report, before it waits for session state,
+and binds the named process by PID and start identity. The rule
 requires the entrypoint's shebang interpreter to run the script itself. An
 interpreter that re-executes another image, such as a macOS framework Python
 stub or an `xcrun` shim like `/usr/bin/python3`, leaves the session without a
