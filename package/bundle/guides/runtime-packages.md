@@ -135,6 +135,7 @@ The features this core implements:
 | `assigned-reference-prefix-v1` | 0.46.0 | `[native_reference] assigned_prefix` |
 | `version-probe-prerelease-v1` | 0.46.0 | `version_probe.parser = "semver-prerelease-line-v1"` |
 | `detect-skip-state-v1` | 0.47.0 | detection manifest rule key `skip_state_update` (no descriptor key; enforced against the manifest the descriptor names) |
+| `version-probe-deny-list-v1` | 0.48.0 | `version_probe` with `deny` (see [Version probe](#version-probe)) |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a
@@ -234,7 +235,14 @@ first core accepting the descriptor's `runtime_api`, and every row of
 descriptor or manifest meets. An entry whose range admits a core below
 that computed floor is refused with `predicate=core-floor`; a floor above
 the computed one passes and prints both bounds, so the gap is visible
-instead of silent. The check is the necessary conditions recorded as data,
+instead of silent. A range with no lower bound at all (`<1.0`, `0.*`) is
+refused before that comparison with `predicate=core-lower-bound`, the
+same first-index-core guard the `core-range` stage applies, so the stage
+never compares a computed floor against a bound the range does not state.
+Because the snapshot spells each schema shape without emulating an older
+loader, the `[fork]` case is also proven against the v0.40.0 definition
+loader from an extracted `v0.40.0` tree: it refuses the descriptor without
+the table and accepts the 0.40-shaped one. The check is the necessary conditions recorded as data,
 not the floor core's loader: semantic validation changes between cores
 (template bounds, value ranges, cross-field rules) are not emulated, and
 the pinned core's prove step stays the only real loader that runs.
@@ -1528,6 +1536,33 @@ new major is the one change a package must review before it admits it, so
 declare `below` and widen it deliberately in a package release. State the
 rule next to the range when a document or comment describes it; a comment
 that names the next minor as the bound is wrong.
+
+`below` means the highest tested release, not the highest allowed one
+(#2917): a release at or beyond `below` in the same major as `min` is
+forward-compatible and launches untested. `host.inspect` reports
+`supported: false` with `version_untested: true`, and the launched session
+carries one `runtime_version_untested` warning. Below `min`, a different major
+than `min`, and a pre-release of `below` stay refused. The declared range
+itself is unchanged; the package owner still widens it deliberately when the
+new release is verified. For a range whose `min` major is 0 (`[0.164.0,
+1.0.0)`), `1.0.0` is a different major than `min` and stays refused.
+
+A package can mark exact releases it knows are broken in a `deny` list:
+
+```toml
+requires = ["version-probe-deny-list-v1"]
+
+[runtime]
+version_probe = { parser = "semver-line-v1", args = ["--version"], min = "1.5.13", below = "1.6.0", deny = ["1.6.1"], line = "fixture {version}" }
+```
+
+A denied release is refused as `agent_runtime_unsupported` wherever it
+stands — inside the declared range, or at or beyond `below` where it would
+otherwise launch untested — and the refusal names the deny list. The list is
+an exact-version refusal, never an upper bound: `1.6.2` still launches.
+Entries parse under the parser's grammar, duplicates are rejected, and at
+most 16 entries are allowed. Declaring `deny` without the feature entry is
+refused, so an older core refuses the package instead of ignoring the list.
 
 ### Version probe environment and deadline
 

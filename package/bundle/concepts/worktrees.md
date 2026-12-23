@@ -100,6 +100,10 @@ Removing a project record never deletes the main repository. The project remove
 command has a separate `--prune-worktrees` option for worktrees Pohunek created;
 it does not remove unrelated worktrees.
 
+Run inside a session, a prune and a single worktree removal reach only the
+worktrees of that session's own descendants
+([Session rights](agent-profiles.md#session-rights)).
+
 A pohunek-owned worktree is removed with `git worktree remove --force`, which
 deletes the checkout but leaves the branch and its commits in the repository.
 `pohunek session rm` does that unconditionally, since it is an explicit operator
@@ -179,8 +183,94 @@ not apply to it. A required hook that outlasts the client's request timeout
 ends the call with the outcome-unknown error while the daemon rolls back: check
 `session list` before retrying.
 
+## Allowing repository hooks
+
+A repository's hook scripts (`.pohunek/hooks/<event>` and the legacy
+`.pohunek/setup`, which counts as `post-create`) run only once the owner allows
+their content for the project. Host scripts need no answer.
+
+### The question
+
+`session new`, `session resume` and `pohunek assistant` in a terminal on the
+host, outside every pohunek session, show the new and changed scripts and take
+one key: `y` runs them, `n` starts without them, `v` shows what was cut, Ctrl-C
+cancels with nothing started. Enter and other keys do nothing. After two minutes
+without a key the start goes on as one without a terminal. One answer covers
+every script shown, also those this session cannot fire. A `no` is kept until
+the content changes. Where the host requires `post-create` and the start would
+run it, the question says so, and `n` starts nothing and keeps no answer. The first ten lines of a script are shown, each cut at 200 characters.
+
+The daemon asks before the start makes anything: no hook has run and no branch,
+checkout or session exists. A script that exists only once checked out
+(rewritten by a filter, `ident`, `working-tree-encoding` or a conversion to
+CRLF, a link out of the tree, written by `pre-create`) is asked about after the
+checkout, which is then removed; a new branch of that start stays, and a branch
+that `--reset-diverged` had reset is named with the ref that keeps its previous
+head. Attributes that leave the committed text as it is, such as `eol=lf` on
+Linux and macOS, do not defer the question.
+
+A start on a branch that another worktree holds, and a resume that would be
+refused, answer with that refusal and ask nothing.
+
+### Starts that cannot ask
+
+Without a terminal, in a background job or under `timeout`, with `--json`, with
+`--host`, from inside a session or from an owner's shell, and on `session
+recover`, the start goes on without the
+unanswered scripts and carries a `hook` warning: `Repository scripts are off
+until you allow them: <events>.`, with the command that answers. The attach
+menu shows that line in its dialog. A script changed under a running session is
+skipped with a log line; a removal whose `pre-remove` or `post-remove` is off
+succeeds and warns that the script did not run.
+
+### One command
+
+`pohunek project hooks <project> [--checkout DIR | --commit REV]` shows every
+script with its state. In a terminal it asks (`y` allows all shown, `n` turns
+them off, Ctrl-C keeps the answers); without one it only shows; `--yes` allows.
+A script that can never run is shown with its reason and takes no answer, and
+`--commit` shows a script that git rewrites on checkout without its text.
+`project rm` drops the answers.
+
+### Rules
+
+- An answer names each script by event and SHA-256 of its content, so a
+  changed, new or moved script is unanswered.
+- The decision is taken again when the hook fires, so it also reaches running
+  sessions. The daemon reads the script once and runs those bytes with
+  `sh -c`: `$0` is the script's path and `BASH_SOURCE` is empty.
+- An allowed script that runs other files of the checkout (`make`,
+  `npm install`) runs them as they are.
+- `pre-create` and `post-remove` are read from the repository the worktree is
+  created from (`--repo`, else the project's main checkout), which may be a
+  linked worktree; the other events are read from the session's worktree or
+  directory. Allow such a script with `--checkout` of that repository.
+- Scripts in a folder without a git repository, larger than 64 KiB, containing
+  a NUL byte or starting with `-` or `+` never run. Use a host script, or `git
+  init` for a plain folder.
+- A required `post-create` that may not run fails the create with
+  `hook_required_not_allowed` before any `post-create` script runs. The message
+  names `pohunek project hooks <project> --commit <commit>` when that commit
+  holds the script's content, else a start on the branch in a terminal; for a
+  script that can never run it says to fix it.
+- Git's own hooks, filters and textconv drivers do not depend on the answers.
+
+### Upgrade
+
+At the first start of a daemon over an older store, the scripts in use are
+allowed without a question: the last 64 script changes in the history of the
+base branches, every worktree and session directory, and the main checkout.
+Versions only on an unmerged branch without a checkout are left out, and so is a
+checkout, the main one included, whose stored sessions all used
+`--no-repo-hooks`; then the history of the main checkout's `HEAD` is left out
+too. A removed directory is not read. A removed worktree does not count for the
+checkout around it; another removed directory counts for it only when its
+session used `--no-repo-hooks`. The daemon serves no client until this ended;
+it takes at most 20 seconds.
+
 A checkout carries its own hook layer, so a pull-request head started with
-`--base-branch refs/pull/<n>/head` would run scripts its author wrote. `pohunek
+`--base-branch refs/pull/<n>/head` runs those of them whose content is already
+allowed. `pohunek
 session new --no-repo-hooks` (`skip_repo_hooks` on `session.new`) runs none of
 the repository layer, neither `.pohunek/hooks/<event>` nor the legacy
 `.pohunek/setup`, for any event of that session and for its whole life:
@@ -227,6 +317,13 @@ runs the copies the checkout carries. With it:
   `hook.*` setting, so the hook pairs change nothing there. Project detection
   runs its read-only git queries, which fire no hook event and apply no
   filter, with the hook path and fsmonitor settings for every session.
+- The daemon's git does not look inside submodules (`git status` and
+  `git diff` would run there under the submodule's own configuration). The
+  check for unsaved work reads each populated submodule itself, turning off
+  what that checkout configures, and keeps the worktree when it cannot tell;
+  `session diff` shows a submodule in the short form, names moved submodule
+  commits and marks no uncommitted work inside a submodule with `-dirty`. A
+  fetch recurses into no submodule.
 - The agent's environment gets `core.hooksPath=/dev/null`,
   `core.fsmonitor=false` and the off settings of every configured hook as
   more `GIT_CONFIG_COUNT` pairs (`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`),

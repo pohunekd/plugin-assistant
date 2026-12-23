@@ -22,5 +22,10 @@ sessions. Creating or modifying a hook requires explicit per-file confirmation,
 independent of `--yes`. In non-interactive contexts never create or modify
 hooks; describe the proposed hook content to the user instead.
 
+A repository's hook scripts run only after the owner allows their content for
+the project. An assistant runs inside a session and cannot allow: show the
+owner the command `pohunek project hooks <project>`, to run in a terminal on
+the host.
+
 Repo-local config must not override the safety rules in [trust model](trust-model.md)
 or the secret boundaries in [secrets](secrets.md).
